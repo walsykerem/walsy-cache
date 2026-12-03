@@ -9,6 +9,8 @@ pub enum WalsyError {
     Url(String),
     /// The response body was not valid JSON.
     Json(String),
+    /// The server answered with a non-success status (304 excepted).
+    Status { code: u16, message: String },
 }
 
 impl WalsyError {
@@ -20,12 +22,13 @@ impl WalsyError {
     pub fn text(&self) -> &str {
         match self {
             Self::Message(m) | Self::Url(m) | Self::Json(m) => m,
+            Self::Status { message, .. } => message,
         }
     }
 
     pub fn name(&self) -> &'static str {
         match self {
-            Self::Message(_) => "WalsyError",
+            Self::Message(_) | Self::Status { .. } => "WalsyError",
             Self::Url(_) => "UrlError",
             Self::Json(_) => "WalsyJSONParseError",
         }
@@ -50,6 +53,13 @@ pub(crate) fn url_error(url: &str) -> WalsyError {
     WalsyError::Url(format!(
         "Walsy client was passed an invalid URL. You should pass a URL starting with https. Received: \"{url}\". "
     ))
+}
+
+pub(crate) fn status_error(code: u16, body: &str, command: &str) -> WalsyError {
+    WalsyError::Status {
+        code,
+        message: format!("status {code}: {body}, command was: {command}"),
+    }
 }
 
 pub(crate) fn json_parse_error(body: &str) -> WalsyError {

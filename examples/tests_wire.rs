@@ -164,8 +164,12 @@ async fn header_names_case_insensitive_and_values_trimmed() {
 async fn empty_body_put_is_invalid_json() {
     let fixture = Fixture::plain().await;
     let response = fixture.put("/k/empty", "").await;
-    assert_eq!(status(&response), 400);
-    assert_eq!(json_body(&response), json!({ "error": "invalid json" }));
+    assert_eq!(status(&response), 400, "raw={response}");
+    assert_eq!(
+        json_body(&response),
+        json!({ "error": "invalid json" }),
+        "raw={response}"
+    );
 }
 
 #[tokio::test]
@@ -173,7 +177,11 @@ async fn invalid_json_put_is_rejected() {
     let fixture = Fixture::plain().await;
     let response = fixture.put("/k/bad", "not json").await;
     assert_eq!(status(&response), 400);
-    assert_eq!(json_body(&response), json!({ "error": "invalid json" }));
+    assert_eq!(
+        json_body(&response),
+        json!({ "error": "invalid json" }),
+        "raw={response}"
+    );
 }
 
 #[tokio::test]
@@ -296,7 +304,11 @@ async fn head_matches_get_metadata_without_body() {
     for name in ["etag", "last-modified", "cache-control", "x-cache"] {
         assert_eq!(header(&get, name), header(&head, name), "header {name}");
     }
-    assert_eq!(header(&head, "content-length"), Some("0"));
+    assert_eq!(
+        header(&head, "content-length"),
+        Some(body(&get).len().to_string().as_str()),
+        "HEAD must describe the body length it omits"
+    );
     assert_eq!(body(&head), "");
 }
 
@@ -468,6 +480,147 @@ async fn chunked_request_does_not_hang() {
     let response = tokio::time::timeout(Duration::from_secs(10), fixture.send(raw))
         .await
         .expect("chunked request must not hang");
-    assert_eq!(status(&response), 400);
-    assert_eq!(json_body(&response), json!({ "error": "invalid json" }));
+    assert_eq!(status(&response), 400, "raw={response}");
+    assert_eq!(
+        json_body(&response),
+        json!({ "error": "bad request" }),
+        "raw={response}"
+    );
+}
+
+#[tokio::test]
+async fn repeated_content_length_is_rejected_and_closed() {
+    let fixture = Fixture::plain().await;
+    let raw = "PUT /k/smuggle HTTP/1.1\r\nHost: fixture\r\nContent-Length: 5\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello";
+    let response = fixture.send(raw).await;
+    assert_eq!(status(&response), 400, "raw={response}");
+    assert_eq!(json_body(&response), json!({ "error": "bad request" }));
+    assert_eq!(header(&response, "Connection"), Some("close"));
+}
+
+#[tokio::test]
+async fn invalid_content_length_is_rejected() {
+    let fixture = Fixture::plain().await;
+    let raw =
+        "PUT /k/x HTTP/1.1\r\nHost: fixture\r\nContent-Length: 1x\r\nConnection: close\r\n\r\n";
+    let response = fixture.send(raw).await;
+    assert_eq!(status(&response), 400, "raw={response}");
+    assert_eq!(json_body(&response), json!({ "error": "bad request" }));
+}
+
+#[tokio::test]
+async fn oversized_head_is_431() {
+    let fixture = Fixture::plain().await;
+    let filler = "x".repeat(70 * 1024);
+    let raw = format!(
+        "GET /health HTTP/1.1\r\nHost: fixture\r\nX-Pad: {filler}\r\nConnection: close\r\n\r\n"
+    );
+    let response = tokio::time::timeout(Duration::from_secs(10), fixture.send(&raw))
+        .await
+        .expect("oversized head must not hang");
+    assert_eq!(status(&response), 431, "raw={response}");
+}
+
+#[tokio::test]
+async fn every_response_carries_a_date() {
+    let fixture = Fixture::plain().await;
+    for path in ["/health", "/metrics", "/missing"] {
+        let response = fixture.get(path).await;
+        assert!(
+            header(&response, "Date").is_some_and(|value| value.ends_with(" GMT")),
+            "missing Date on {path}, raw={response}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn errors_are_not_storable() {
+    let fixture = Fixture::plain().await;
+    for path in ["/missing", "/error/500", "/k/absent"] {
+        let response = fixture.get(path).await;
+        assert!(
+            header(&response, "Cache-Control").is_some_and(|value| value.contains("no-store")),
+            "missing no-store on {path}, raw={response}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn keys_listing_is_bounded_and_sorted() {
+    let fixture = Fixture::plain().await;
+    for name in ["b", "a", "c"] {
+        let put = fixture.put(&format!("/k/{name}"), r#"{"value":1}"#).await;
+        assert_eq!(status(&put), 200);
+    }
+    let all = fixture.get("/keys").await;
+    assert_eq!(status(&all), 200);
+    assert_eq!(
+        json_body(&all),
+        json!({"keys": ["a", "b", "c"], "count": 3})
+    );
+    let one = fixture.get("/keys?limit=1").await;
+    assert_eq!(json_body(&one), json!({"keys": ["a"], "count": 1}));
+    let prefixed = fixture.get("/keys?prefix=b").await;
+    assert_eq!(json_body(&prefixed), json!({"keys": ["b"], "count": 1}));
+}
+
+#[tokio::test]
+async fn health_reports_live_entries() {
+    let fixture = Fixture::plain().await;
+    let empty = fixture.get("/health").await;
+    assert_eq!(status(&empty), 200);
+    assert_eq!(json_body(&empty), json!({"status": "ok", "entries": 0}));
+    fixture.put("/k/one", r#"{"value":1}"#).await;
+    let filled = fixture.get("/health").await;
+    assert_eq!(json_body(&filled), json!({"status": "ok", "entries": 1}));
+}
+
+#[tokio::test]
+async fn if_match_rejects_a_mismatched_write() {
+    let fixture = Fixture::plain().await;
+    let put = fixture.put("/k/tag", r#"{"value":"one"}"#).await;
+    let etag = header(&put, "ETag").unwrap().to_owned();
+    let stale = fixture
+        .send(&request(
+            "PUT",
+            "/k/tag",
+            &[("If-Match", "\"deadbeef\"")],
+            r#"{"value":"two"}"#,
+        ))
+        .await;
+    assert_eq!(status(&stale), 412, "raw={stale}");
+    let fresh = fixture
+        .send(&request(
+            "PUT",
+            "/k/tag",
+            &[("If-Match", etag.as_str())],
+            r#"{"value":"two"}"#,
+        ))
+        .await;
+    assert_eq!(status(&fresh), 200, "raw={fresh}");
+    assert_eq!(json_body(&fixture.get("/k/tag").await), json!("two"));
+}
+
+#[tokio::test]
+async fn if_none_match_star_blocks_replacing_an_existing_key() {
+    let fixture = Fixture::plain().await;
+    fixture.put("/k/exists", r#"{"value":1}"#).await;
+    let blocked = fixture
+        .send(&request(
+            "PUT",
+            "/k/exists",
+            &[("If-None-Match", "*")],
+            r#"{"value":2}"#,
+        ))
+        .await;
+    assert_eq!(status(&blocked), 412, "raw={blocked}");
+    let created = fixture
+        .send(&request(
+            "PUT",
+            "/k/new",
+            &[("If-None-Match", "*")],
+            r#"{"value":3}"#,
+        ))
+        .await;
+    assert_eq!(status(&created), 200, "raw={created}");
 }

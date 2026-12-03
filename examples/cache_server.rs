@@ -5,7 +5,8 @@
 // answers one {"result": ...} per command. The REST face is `PUT/GET/HEAD/DELETE
 // /k/{key}` with ETag, Last-Modified, Cache-Control and conditional requests.
 // Connections are kept alive unless the client asks to close.
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::net::SocketAddr;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
@@ -46,6 +47,7 @@ struct State {
     map: HashMap<String, Entry>,
     recency: HashMap<String, u64>,
     meta: HashMap<String, Meta>,
+    heap: BinaryHeap<Reverse<(u64, String)>>,
     tick: u64,
     metrics: Metrics,
 }
@@ -773,7 +775,9 @@ fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        412 => "Precondition Failed",
         413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
@@ -879,11 +883,38 @@ fn percent_decode(text: &str) -> Option<String> {
 
 fn fnv(value: &Value, seed: u64) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ seed;
-    for byte in value.to_string().bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    hash_value(value, &mut hash);
     hash
+}
+
+// Hashes the JSON tree directly so the ETag does not need a serialized copy.
+fn hash_value(value: &Value, hash: &mut u64) {
+    fn mix(bytes: &[u8], hash: &mut u64) {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    match value {
+        Value::Null => mix(b"null", hash),
+        Value::Bool(flag) => mix(if *flag { b"true" } else { b"false" }, hash),
+        Value::Number(number) => mix(number.to_string().as_bytes(), hash),
+        Value::String(text) => mix(text.as_bytes(), hash),
+        Value::Array(items) => {
+            for item in items {
+                hash_value(item, hash);
+                mix(b",", hash);
+            }
+        }
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                mix(name.as_bytes(), hash);
+                mix(b":", hash);
+                hash_value(field, hash);
+                mix(b",", hash);
+            }
+        }
+    }
 }
 
 struct Request {
@@ -912,15 +943,18 @@ impl Request {
     }
 
     fn max_stale(&self) -> Option<u64> {
-        let directive = self
-            .header("cache-control")?
-            .split(',')
-            .map(str::trim)
-            .find(|part| part.starts_with("max-stale"))?;
-        match directive.split_once('=') {
-            Some((_, value)) => value.trim().parse().ok(),
-            None => Some(u64::MAX),
+        for part in self.header("cache-control")?.split(',') {
+            let part = part.trim();
+            if part.eq_ignore_ascii_case("max-stale") {
+                return Some(u64::MAX);
+            }
+            if let Some((name, value)) = part.split_once('=') {
+                if name.trim().eq_ignore_ascii_case("max-stale") {
+                    return value.trim().parse().ok();
+                }
+            }
         }
+        None
     }
 }
 
@@ -960,6 +994,8 @@ struct Response {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    // Set for HEAD, where the body stays empty but Content-Length describes it.
+    length: Option<usize>,
 }
 
 impl Response {
@@ -968,6 +1004,7 @@ impl Response {
             status,
             headers: Vec::new(),
             body: Vec::new(),
+            length: None,
         }
     }
 
@@ -993,7 +1030,17 @@ fn render(response: &Response, keep_alive: bool) -> Vec<u8> {
     for (name, value) in &response.headers {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
-    head.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
+    if !response
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("date"))
+    {
+        head.push_str(&format!("Date: {}\r\n", http_date(now_secs())));
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\n",
+        response.length.unwrap_or(response.body.len())
+    ));
     head.push_str(if keep_alive {
         "Connection: keep-alive\r\n"
     } else {
@@ -1012,6 +1059,19 @@ fn method_not_allowed(allowed: &str) -> Response {
 }
 
 type Limiter = Arc<Mutex<HashMap<std::net::IpAddr, (Instant, u32)>>>;
+
+// Length-independent comparison so a wrong token cannot be recovered byte by byte.
+fn token_eq(given: &str, wanted: &str) -> bool {
+    let (given, wanted) = (given.as_bytes(), wanted.as_bytes());
+    if given.len() != wanted.len() {
+        return false;
+    }
+    given
+        .iter()
+        .zip(wanted)
+        .fold(0u8, |diff, (left, right)| diff | (left ^ right))
+        == 0
+}
 
 fn limited(limiter: &Limiter, peer: Option<SocketAddr>, limit: u32) -> bool {
     if limit == 0 {
@@ -1034,27 +1094,39 @@ fn touch(state: &mut State, name: &str) {
     state.tick += 1;
     let tick = state.tick;
     state.recency.insert(name.to_owned(), tick);
+    state.heap.push(Reverse((tick, name.to_owned())));
 }
 
 fn evict(state: &mut State, max_entries: usize) {
     if max_entries == 0 {
         return;
     }
+    // The heap keeps the least recently touched key on top; entries left behind
+    // by rewrites are skipped once their recency no longer matches.
     while state.map.len() > max_entries {
-        let victim = match state
+        let Some(Reverse((tick, name))) = state.heap.pop() else {
+            let victim = state.map.keys().next().cloned().unwrap_or_default();
+            state.map.remove(&victim);
+            state.meta.remove(&victim);
+            state.recency.remove(&victim);
+            state.metrics.evictions += 1;
+            continue;
+        };
+        let stale_tick = state.recency.get(&name).is_some_and(|at| *at != tick);
+        if stale_tick || !state.map.contains_key(&name) {
+            continue;
+        }
+        state.map.remove(&name);
+        state.meta.remove(&name);
+        state.recency.remove(&name);
+        state.metrics.evictions += 1;
+    }
+    if state.heap.len() > state.map.len() * 4 + 64 {
+        state.heap = state
             .recency
             .iter()
-            .filter(|(name, _)| state.map.contains_key(*name))
-            .min_by_key(|(_, tick)| *tick)
-            .map(|(name, _)| name.clone())
-        {
-            Some(name) => name,
-            None => state.map.keys().next().cloned().unwrap_or_default(),
-        };
-        state.map.remove(&victim);
-        state.meta.remove(&victim);
-        state.recency.remove(&victim);
-        state.metrics.evictions += 1;
+            .map(|(name, tick)| Reverse((*tick, name.clone())))
+            .collect();
     }
 }
 
@@ -1092,11 +1164,15 @@ fn etag_matches(list: &str, etag: &str) -> bool {
         .any(|part| part.trim() == "*" || naked(part) == ours)
 }
 
-fn command(store: &Store, request: &Request) -> Response {
+fn command(store: &Store, request: &Request, config: &Config) -> Response {
     let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
         return Response::json(400, json!({ "error": "invalid json" }));
     };
-    Response::json(200, run_batch(store, &body))
+    let result = run_batch(store, &body);
+    if config.max_entries > 0 {
+        evict(&mut store.lock().unwrap(), config.max_entries);
+    }
+    Response::json(200, result)
 }
 
 fn metrics(store: &Store) -> Value {
@@ -1122,6 +1198,10 @@ fn metrics(store: &Store) -> Value {
     })
 }
 
+fn precondition_failed() -> Response {
+    Response::json(412, json!({ "error": "precondition failed" }))
+}
+
 fn put(store: &Store, name: &str, request: &Request, config: &Config) -> Response {
     let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
         return Response::json(400, json!({ "error": "invalid json" }));
@@ -1137,29 +1217,46 @@ fn put(store: &Store, name: &str, request: &Request, config: &Config) -> Respons
         None => None,
     };
     let mut state = store.lock().unwrap();
+    let existing = state.map.get(name).is_some_and(live);
+    if let Some(list) = request.header("if-match") {
+        let current = meta_for(&mut state, name).filter(|_| existing);
+        let allowed = current.is_some_and(|meta| {
+            list.split(',')
+                .any(|part| part.trim() == "*" || etag_matches(part, &meta.etag))
+        });
+        if !allowed {
+            return precondition_failed();
+        }
+    }
+    if request
+        .header("if-none-match")
+        .is_some_and(|list| list.trim() == "*")
+        && existing
+    {
+        return precondition_failed();
+    }
     let expires = ttl_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
-    state.map.insert(
-        name.to_owned(),
-        Entry {
-            value: value.clone(),
-            expires,
-        },
-    );
-    touch(&mut state, name);
+    state.tick += 1;
     let tick = state.tick;
+    let etag = format!("\"{:016x}\"", fnv(&value, tick));
+    let modified = now_secs();
+    state.map.insert(name.to_owned(), Entry { value, expires });
+    state.recency.insert(name.to_owned(), tick);
+    state.heap.push(Reverse((tick, name.to_owned())));
     state.meta.insert(
         name.to_owned(),
         Meta {
-            etag: format!("\"{:016x}\"", fnv(&value, tick)),
-            modified: now_secs(),
+            etag: etag.clone(),
+            modified,
         },
     );
     evict(&mut state, config.max_entries);
-    let mut response = Response::json(200, json!({ "ok": true }));
+    drop(state);
     let max_age = ttl_ms.map_or(0, |ms| ms.div_ceil(1000));
+    let mut response = Response::json(200, json!({ "ok": true }));
     response
-        .header("ETag", &state.meta[name].etag)
-        .header("Last-Modified", &http_date(state.meta[name].modified))
+        .header("ETag", &etag)
+        .header("Last-Modified", &http_date(modified))
         .header("Cache-Control", &format!("max-age={max_age}"))
         .header("X-Cache", "MISS");
     response
@@ -1212,13 +1309,15 @@ fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> R
     } else {
         0
     };
-    let conditional = request
-        .header("if-none-match")
-        .is_some_and(|list| etag_matches(list, &meta.etag))
-        || request
+    let age = now_secs().saturating_sub(meta.modified);
+    // If-None-Match takes precedence; a date is only consulted without it.
+    let conditional = match request.header("if-none-match") {
+        Some(list) => etag_matches(list, &meta.etag),
+        None => request
             .header("if-modified-since")
             .and_then(parse_http_date)
-            .is_some_and(|at| meta.modified <= at);
+            .is_some_and(|at| meta.modified <= at),
+    };
     if fresh && conditional {
         state.metrics.not_modified += 1;
         state.metrics.hits += 1;
@@ -1227,6 +1326,7 @@ fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> R
             .header("ETag", &meta.etag)
             .header("Last-Modified", &http_date(meta.modified))
             .header("Cache-Control", &format!("max-age={max_age}"))
+            .header("Age", &age.to_string())
             .header("X-Cache", "HIT");
         return response;
     }
@@ -1240,13 +1340,18 @@ fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> R
         .header("ETag", &meta.etag)
         .header("Last-Modified", &http_date(meta.modified))
         .header("Cache-Control", &format!("max-age={max_age}"))
+        .header("Age", &age.to_string())
         .header("X-Cache", if fresh { "HIT" } else { "STALE" });
     if !fresh {
         response.header("Warning", "110 - \"Response is Stale\"");
     }
-    if request.method != "HEAD" {
-        response.header("Content-Type", "application/json");
-        response.body = value.to_string().into_bytes();
+    drop(state);
+    let text = value.to_string();
+    response.header("Content-Type", "application/json");
+    if request.method == "HEAD" {
+        response.length = Some(text.len());
+    } else {
+        response.body = text.into_bytes();
     }
     response
 }
@@ -1257,12 +1362,47 @@ fn delete(store: &Store, name: &str) -> Response {
     state.meta.remove(name);
     state.recency.remove(name);
     if removed {
-        Response::new(204)
+        let mut response = Response::new(204);
+        response.header("Cache-Control", "no-store");
+        response
     } else {
         let mut response = Response::json(404, json!({ "error": "not found" }));
         response.header("Cache-Control", "no-store");
         response
     }
+}
+
+fn list_keys(store: &Store, request: &Request) -> Response {
+    let prefix = request
+        .param("prefix")
+        .and_then(percent_decode)
+        .unwrap_or_default();
+    let limit = request
+        .param("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(100)
+        .min(1_000);
+    let state = store.lock().unwrap();
+    let mut keys: Vec<&str> = state
+        .map
+        .iter()
+        .filter(|(name, entry)| live(entry) && name.starts_with(&prefix))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    keys.sort_unstable();
+    keys.truncate(limit);
+    let mut response = Response::json(200, json!({ "keys": keys, "count": keys.len() }));
+    response.header("Cache-Control", "no-store");
+    response
+}
+
+fn health(store: &Store) -> Response {
+    let state = store.lock().unwrap();
+    let entries = state.map.values().filter(|entry| live(entry)).count();
+    drop(state);
+    let mut response = Response::json(200, json!({ "status": "ok", "entries": entries }));
+    response.header("Cache-Control", "no-store");
+    response
 }
 
 fn events(request: &Request) -> Response {
@@ -1305,7 +1445,7 @@ fn handle(
         request.header("authorization").is_some_and(|value| {
             value
                 .strip_prefix("Bearer ")
-                .is_some_and(|given| given == wanted)
+                .is_some_and(|given| token_eq(given, wanted))
         })
     };
     // The admin route accepts the admin token even when a general token guards the rest.
@@ -1329,7 +1469,7 @@ fn handle(
     }
     if path == "/" || path == "/pipeline" {
         return if request.method == "POST" {
-            command(store, request)
+            command(store, request, config)
         } else {
             method_not_allowed("POST")
         };
@@ -1354,7 +1494,7 @@ fn handle(
                 let valid = request.header("authorization").is_some_and(|value| {
                     value
                         .strip_prefix("Bearer ")
-                        .is_some_and(|given| given == admin)
+                        .is_some_and(|given| token_eq(given, admin))
                 });
                 if !valid {
                     return Response::json(401, json!({ "error": "unauthorized" }));
@@ -1364,6 +1504,20 @@ fn handle(
         let mut response = Response::json(200, metrics(store));
         response.header("Cache-Control", "no-store");
         return response;
+    }
+    if path == "/keys" {
+        return if request.method == "GET" {
+            list_keys(store, request)
+        } else {
+            method_not_allowed("GET")
+        };
+    }
+    if path == "/health" {
+        return if request.method == "GET" {
+            health(store)
+        } else {
+            method_not_allowed("GET")
+        };
     }
     if path == "/events" {
         return if request.method == "GET" {
@@ -1389,6 +1543,22 @@ fn handle(
     Response::json(404, json!({ "error": "not found" }))
 }
 
+async fn read_into(stream: &mut TcpStream, buffer: &mut Vec<u8>, idle: Duration) -> bool {
+    let mut chunk = [0u8; 4096];
+    match tokio::time::timeout(idle, stream.read(&mut chunk)).await {
+        Ok(Ok(count)) if count > 0 => {
+            buffer.extend_from_slice(&chunk[..count]);
+            true
+        }
+        _ => false,
+    }
+}
+
+async fn reject(stream: &mut TcpStream, response: &Response) {
+    let response = render(response, false);
+    let _ = stream.write_all(&response).await;
+}
+
 async fn serve(mut stream: TcpStream, store: Store, config: Arc<Config>, limiter: Limiter) {
     let peer = stream.peer_addr().ok();
     let mut buffer: Vec<u8> = Vec::new();
@@ -1398,50 +1568,73 @@ async fn serve(mut stream: TcpStream, store: Store, config: Arc<Config>, limiter
                 break index;
             }
             if buffer.len() > MAX_HEAD {
-                let response = Response::json(413, json!({ "error": "payload too large" }));
-                let _ = stream.write_all(&render(&response, false)).await;
-                return;
+                let mut response =
+                    Response::json(431, json!({ "error": "request header fields too large" }));
+                response.header("Cache-Control", "no-store");
+                return reject(&mut stream, &response).await;
             }
-            let mut chunk = [0u8; 4096];
-            match stream.read(&mut chunk).await {
-                Ok(0) | Err(_) => return,
-                Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+            if !read_into(&mut stream, &mut buffer, Duration::from_secs(30)).await {
+                return;
             }
         };
         let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
         let mut length = 0usize;
+        let mut declared = 0usize;
         let mut invalid = false;
-        for line in head.split("\r\n") {
-            if let Some((name, value)) = line.split_once(':') {
-                if name.trim().eq_ignore_ascii_case("content-length") {
-                    match value.trim().parse::<usize>() {
-                        Ok(parsed) if parsed <= MAX_BODY => length = parsed,
-                        _ => invalid = true,
-                    }
+        let mut too_large = false;
+        let mut chunked = false;
+        for line in head.split("\r\n").skip(1) {
+            let Some((name, value)) = line.split_once(':') else {
+                invalid = true;
+                continue;
+            };
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("transfer-encoding") && !value.trim().is_empty() {
+                chunked = true;
+            }
+            if name.eq_ignore_ascii_case("content-length") {
+                declared += 1;
+                match value.trim().parse::<usize>() {
+                    Ok(parsed) if parsed <= MAX_BODY => length = parsed,
+                    Ok(_) => too_large = true,
+                    Err(_) => invalid = true,
                 }
             }
         }
-        if invalid {
-            let response = Response::json(413, json!({ "error": "payload too large" }));
-            let _ = stream.write_all(&render(&response, false)).await;
-            return;
+        // A chunked body, repeated or malformed length, or a field without a colon
+        // leaves the framing ambiguous, so the connection is closed instead of guessed.
+        if chunked || declared > 1 || invalid {
+            let mut response = Response::json(400, json!({ "error": "bad request" }));
+            response.header("Cache-Control", "no-store");
+            return reject(&mut stream, &response).await;
+        }
+        if too_large {
+            let mut response = Response::json(413, json!({ "error": "payload too large" }));
+            response.header("Cache-Control", "no-store");
+            return reject(&mut stream, &response).await;
         }
         let body_start = head_end + 4;
         while buffer.len() < body_start + length {
-            let mut chunk = [0u8; 4096];
-            match stream.read(&mut chunk).await {
-                Ok(0) | Err(_) => return,
-                Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+            if !read_into(&mut stream, &mut buffer, Duration::from_secs(30)).await {
+                return;
             }
         }
         let body = buffer[body_start..body_start + length].to_vec();
         buffer.drain(..body_start + length);
         let Some(request) = parse_request(&head, body) else {
-            let response = Response::json(400, json!({ "error": "bad request" }));
-            let _ = stream.write_all(&render(&response, false)).await;
-            return;
+            let mut response = Response::json(400, json!({ "error": "bad request" }));
+            response.header("Cache-Control", "no-store");
+            return reject(&mut stream, &response).await;
         };
-        let response = handle(&store, &config, &limiter, peer, &request);
+        let mut response = handle(&store, &config, &limiter, peer, &request);
+        if response.status >= 400
+            && !response
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("cache-control"))
+        {
+            response.header("Cache-Control", "no-store");
+        }
         let keep_alive = request.keep_alive;
         if stream
             .write_all(&render(&response, keep_alive))

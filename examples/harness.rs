@@ -34,7 +34,9 @@ impl Fixture {
 
     pub async fn send(&self, raw: &str) -> String {
         let mut stream = TcpStream::connect(self.addr).await.unwrap();
-        stream.write_all(raw.as_bytes()).await.unwrap();
+        // A server that rejects an oversized head closes early; a broken pipe here
+        // still leaves the response to read.
+        let _ = stream.write_all(raw.as_bytes()).await;
         let mut out = Vec::new();
         let _ = stream.read_to_end(&mut out).await;
         String::from_utf8_lossy(&out).into_owned()

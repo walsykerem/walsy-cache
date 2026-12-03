@@ -626,3 +626,75 @@ async fn put_rejects_invalid_payloads() {
     assert_eq!(status(&fractional), 400, "raw={fractional}");
     assert_eq!(json_body(&fractional), json!({"error": "invalid ttl_ms"}));
 }
+
+#[tokio::test]
+async fn if_none_match_takes_precedence_over_if_modified_since() {
+    let fixture = Fixture::plain().await;
+    let put = fixture
+        .put("/k/precedence", &value_body(json!("v"), None))
+        .await;
+    let seen = header(&put, "Last-Modified").unwrap().to_owned();
+    let raw = fixture
+        .send(&request(
+            "GET",
+            "/k/precedence",
+            &[
+                ("If-None-Match", "\"does-not-match\""),
+                ("If-Modified-Since", seen.as_str()),
+            ],
+            "",
+        ))
+        .await;
+    assert_eq!(
+        status(&raw),
+        200,
+        "a mismatching validator must win over an old date, raw={raw}"
+    );
+}
+
+#[tokio::test]
+async fn hit_reports_age_and_zero_remaining_max_age_when_stale() {
+    let fixture = Fixture::start(Config {
+        stale_window: Duration::from_secs(60),
+        ..Config::tests()
+    })
+    .await;
+    fixture
+        .put("/k/aging", &value_body(json!("v"), Some(1)))
+        .await;
+    let hit = fixture.get("/k/aging").await;
+    assert_eq!(status(&hit), 200);
+    assert!(header(&hit, "Age").is_some(), "raw={hit}");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let stale = fixture
+        .send(&request(
+            "GET",
+            "/k/aging",
+            &[("Cache-Control", "max-stale=60")],
+            "",
+        ))
+        .await;
+    assert_eq!(status(&stale), 200);
+    assert_eq!(header(&stale, "X-Cache"), Some("STALE"));
+    assert_eq!(header(&stale, "Cache-Control"), Some("max-age=0"));
+    assert!(header(&stale, "Warning").is_some_and(|value| value.starts_with("110")));
+}
+
+#[tokio::test]
+async fn command_writes_respect_the_entry_cap() {
+    let fixture = Fixture::start(Config {
+        max_entries: 2,
+        ..Config::tests()
+    })
+    .await;
+    for name in ["a", "b", "c"] {
+        let raw = request("POST", "/", &[], &json!(["SET", name, "value"]).to_string());
+        let response = fixture.send(&raw).await;
+        assert_eq!(status(&response), 200, "raw={response}");
+    }
+    let health = fixture.get("/health").await;
+    assert!(
+        json_body(&health)["entries"].as_u64().unwrap_or(9) <= 2,
+        "the command plane must honour the cap, raw={health}"
+    );
+}
