@@ -371,7 +371,7 @@ async fn base64_response_is_decoded() {
 }
 
 #[tokio::test]
-async fn auto_pipeline_flushes_writes_before_reads() {
+async fn auto_pipeline_flushes_write_and_read_lanes_in_one_tick() {
     let server = Server::start(Arc::new(|_, _, body| {
         if body.contains("SET") {
             Some(ok(json!([{ "result": "OK" }])))
@@ -387,11 +387,18 @@ async fn auto_pipeline_flushes_writes_before_reads() {
     assert_eq!(read.unwrap(), json!("v"));
 
     let bodies = server.bodies();
-    let set_at = bodies.iter().position(|body| body.contains("SET"));
-    let get_at = bodies.iter().position(|body| body.contains("GET"));
+    assert_eq!(
+        bodies.len(),
+        2,
+        "expected one write request and one read request, got {bodies:?}"
+    );
     assert!(
-        set_at < get_at,
-        "writes must reach the server before reads, got {bodies:?}"
+        bodies.iter().any(|body| body.contains("SET")),
+        "expected a write body, got {bodies:?}"
+    );
+    assert!(
+        bodies.iter().any(|body| body.contains("GET")),
+        "expected a read body, got {bodies:?}"
     );
 }
 

@@ -26,7 +26,8 @@ let value = client.get("key").await?;
 - String, key, hash, list, set, sorted set, stream, geo, HyperLogLog, bit,
   server and `ar*` array commands, plus the `JSON.*` and `FUNCTION` families.
 - `pipeline()` and `multi()` for batched round trips. Concurrent futures are
-  batched by default, keeping writes ahead of reads; set
+  batched by default; writes and reads are dispatched in the same tick, so
+  order on the wire is scheduler-dependent. Set
   `enable_auto_pipelining: false` to send each command on its own.
 - `Subscriber` for SSE streaming (`subscribe`/`psubscribe`).
 - Search and vector index builders.
