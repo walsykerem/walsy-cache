@@ -585,14 +585,29 @@ impl EventStreamParser {
         self.buffer.push_str(chunk);
         let mut messages = Vec::new();
         let mut start = 0;
-        while let Some(relative) = self.buffer[start..].find('\n') {
-            let end = start + relative;
-            let line_end = if self.buffer[start..end].ends_with('\r') {
-                end - 1
-            } else {
-                end
+        let mut index = 0;
+        while index < self.buffer.len() {
+            // SSE allows CR, LF and CRLF; a trailing CR waits for the next chunk
+            // because it may be the first half of a split CRLF pair.
+            let (end, next) = match self.buffer.as_bytes()[index] {
+                b'\n' => (index, index + 1),
+                b'\r' => {
+                    if index + 1 == self.buffer.len() {
+                        break;
+                    }
+                    let next = if self.buffer.as_bytes()[index + 1] == b'\n' {
+                        index + 2
+                    } else {
+                        index + 1
+                    };
+                    (index, next)
+                }
+                _ => {
+                    index += 1;
+                    continue;
+                }
             };
-            let line = &self.buffer[start..line_end];
+            let line = &self.buffer[start..end];
             if line.is_empty() {
                 if let Some(message) = take_data(&mut self.data) {
                     messages.push(message);
@@ -600,7 +615,8 @@ impl EventStreamParser {
             } else {
                 push_field(&mut self.data, line);
             }
-            start = end + 1;
+            index = next;
+            start = next;
         }
         if start > 0 {
             self.buffer.drain(..start);
@@ -609,6 +625,8 @@ impl EventStreamParser {
     }
 
     fn finish(&mut self) -> Option<String> {
+        // End of stream turns a pending CR into a plain terminator; whatever data
+        // is left is delivered even without the closing blank line.
         let trailing = self.buffer.strip_suffix('\r').unwrap_or(&self.buffer);
         if !trailing.is_empty() {
             push_field(&mut self.data, trailing);
@@ -642,6 +660,17 @@ fn take_data(data: &mut String) -> Option<String> {
     }
 }
 
+/// True when the Accept value names the event-stream media type, ignoring
+/// case, surrounding whitespace and media-type parameters. A comma-separated
+/// list matches if any member does.
+fn accepts_event_stream(value: &str) -> bool {
+    value.split(',').any(|item| {
+        item.split(';')
+            .next()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/event-stream"))
+    })
+}
+
 #[async_trait]
 impl Requester for HttpClient {
     async fn request(&self, req: Request) -> Result<Response, WalsyError> {
@@ -656,7 +685,7 @@ impl Requester for HttpClient {
 
         let is_event_stream = request_headers
             .iter()
-            .any(|(key, value)| key.eq_ignore_ascii_case("accept") && value == "text/event-stream");
+            .any(|(key, value)| key.eq_ignore_ascii_case("accept") && accepts_event_stream(value));
 
         let mut url = self.base_url.clone();
         for segment in req.path.as_deref().unwrap_or(&[]) {
@@ -1018,6 +1047,115 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn large_error_body_is_truncated_but_keeps_status_and_message() {
+        let padding = "x".repeat(500_000);
+        let body = format!(r#"{{"error":"boom","padding":"{padding}"}}"#);
+        let base_url = mock_server(format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let client = test_client(&base_url);
+
+        let error = match client.request(ping_request()).await {
+            Ok(_) => panic!("expected an error response"),
+            Err(error) => error,
+        };
+        let WalsyError::Status { code, message } = error else {
+            panic!("expected a status error");
+        };
+        assert_eq!(code, 500);
+        assert!(message.contains("500"), "status kept: {message}");
+        assert!(message.contains("boom"), "server error kept: {message}");
+        assert!(
+            message.chars().count() < 400,
+            "message must not echo the whole body: {} chars",
+            message.chars().count()
+        );
+    }
+
+    #[tokio::test]
+    async fn large_non_json_error_body_is_truncated() {
+        let body = "e".repeat(500_000);
+        let base_url = mock_server(format!(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let client = test_client(&base_url);
+
+        let error = match client.request(ping_request()).await {
+            Ok(_) => panic!("expected an error response"),
+            Err(error) => error,
+        };
+        let message = error.text();
+        assert!(message.contains("502"), "status kept");
+        assert!(
+            message.chars().count() < 400,
+            "message must not echo the whole body: {} chars",
+            message.chars().count()
+        );
+    }
+
+    #[tokio::test]
+    async fn accept_header_variants_take_the_event_stream_path() {
+        for accept in [
+            "text/event-stream; charset=utf-8",
+            "application/json, text/event-stream",
+        ] {
+            let body = "data: hello\n\n";
+            let base_url = mock_server(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ))
+            .await;
+            let client = test_client(&base_url);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let sink = seen.clone();
+            let mut request = ping_request();
+            request.headers = Some(vec![("Accept".into(), accept.into())]);
+            request.on_message = Some(Arc::new(move |message| {
+                sink.lock().unwrap().push(message);
+            }));
+
+            let response = client.request(request).await.unwrap();
+            assert_eq!(response.result, Some(Value::Number(1.into())));
+            for _ in 0..100 {
+                if seen.lock().unwrap().as_slice() == ["hello"] {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                seen.lock().unwrap().as_slice(),
+                ["hello"],
+                "accept {accept:?} must stream"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_event_stream_accept_does_not_stream() {
+        let body = "data: hello\n\n";
+        let base_url = mock_server(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let client = test_client(&base_url);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let mut request = ping_request();
+        request.headers = Some(vec![("Accept".into(), "application/json".into())]);
+        request.on_message = Some(Arc::new(move |message| {
+            sink.lock().unwrap().push(message);
+        }));
+
+        assert!(client.request(request).await.is_err());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn encodes_path_segments() {
         assert_eq!(encode_path_segment("a/b?c").unwrap(), "a%2Fb%3Fc");
@@ -1063,6 +1201,36 @@ mod tests {
             parser.feed("\ndata: two\r\n\r\n"),
             vec!["one\ntwo".to_owned()]
         );
+    }
+
+    #[test]
+    fn event_stream_accepts_cr_only_framing() {
+        let mut parser = EventStreamParser::default();
+        assert_eq!(
+            parser.feed("data: one\r\rdata: two\r\r"),
+            vec!["one".to_owned()]
+        );
+        assert_eq!(parser.finish(), Some("two".to_owned()));
+    }
+
+    #[test]
+    fn event_stream_crlf_split_across_chunks() {
+        let mut parser = EventStreamParser::default();
+        assert!(parser.feed("data: one\r").is_empty());
+        assert!(parser.feed("\n\r").is_empty());
+        assert_eq!(parser.feed("\n"), vec!["one".to_owned()]);
+        assert_eq!(parser.buffered(), 0);
+    }
+
+    #[test]
+    fn event_stream_accept_value_is_parsed_leniently() {
+        assert!(accepts_event_stream("text/event-stream"));
+        assert!(accepts_event_stream(" TEXT/Event-Stream ; charset=utf-8"));
+        assert!(accepts_event_stream("application/json, text/event-stream"));
+        assert!(accepts_event_stream("text/event-stream,application/json"));
+        assert!(!accepts_event_stream("application/json"));
+        assert!(!accepts_event_stream("text/event-streaming"));
+        assert!(!accepts_event_stream(""));
     }
 
     #[test]

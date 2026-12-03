@@ -701,13 +701,15 @@ async fn hit_reports_age_and_zero_remaining_max_age_when_stale() {
         ..Config::tests()
     })
     .await;
+    // A 1 ms lifetime raced the first read under a loaded test run; the lifetime
+    // only needs to be long enough for one round trip and short enough to stale.
     fixture
-        .put("/k/aging", &value_body(json!("v"), Some(1)))
+        .put("/k/aging", &value_body(json!("v"), Some(200)))
         .await;
     let hit = fixture.get("/k/aging").await;
     assert_eq!(status(&hit), 200);
     assert!(header(&hit, "Age").is_some(), "raw={hit}");
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
     let stale = fixture
         .send(&request(
             "GET",
@@ -1016,4 +1018,333 @@ async fn command_batch_cap_is_enforced_at_the_boundary() {
         .await;
     assert_eq!(status(&raw), 400, "raw={raw}");
     assert_eq!(json_body(&raw), json!({"error": "ERR batch too large"}));
+}
+
+// ---------------------------------------------------------------------------
+// Defensive argument handling and validator framing
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn truncated_commands_do_not_take_the_store_down() {
+    // Every one of these used to index a missing argument, panic the connection
+    // task while holding the store lock, and poison every later request.
+    let fixture = Fixture::plain().await;
+    let bare = [
+        "LPUSH", "RPUSH", "LPOP", "RPOP", "HSET", "HMSET", "HDEL", "SADD", "SREM", "ZADD", "ZREM",
+        "SETEX", "INCRBY", "DECRBY", "MSET", "MGET", "DEL", "EXISTS", "HMGET", "SET", "EXPIRE",
+        "PERSIST", "TTL", "GET", "INCR",
+    ];
+    for name in bare {
+        let raw = fixture
+            .send(&request("POST", "/", &[], &json!([name]).to_string()))
+            .await;
+        assert_eq!(status(&raw), 200, "{name} must answer, raw={raw}");
+    }
+    let health = fixture.get("/health").await;
+    assert_eq!(
+        status(&health),
+        200,
+        "store must still answer, raw={health}"
+    );
+    let put = fixture
+        .put("/k/alive", &value_body(json!("yes"), None))
+        .await;
+    assert_eq!(status(&put), 201, "raw={put}");
+    assert_eq!(json_body(&fixture.get("/k/alive").await), json!("yes"));
+}
+
+#[tokio::test]
+async fn set_with_a_non_numeric_expiry_is_a_syntax_error() {
+    let fixture = Fixture::plain().await;
+    for command in [
+        json!(["SET", "k", "v", "EX", "soon"]),
+        json!(["SET", "k", "v", "PX", "later"]),
+        json!(["SETEX", "k", "soon", "v"]),
+    ] {
+        let raw = fixture
+            .send(&request("POST", "/", &[], &command.to_string()))
+            .await;
+        assert_eq!(status(&raw), 200, "raw={raw}");
+        assert_eq!(
+            json_body(&raw),
+            json!({ "error": "ERR syntax error" }),
+            "command={command}"
+        );
+    }
+    // A rejected command must not leave an already-expired entry behind.
+    assert_eq!(status(&fixture.get("/k/k").await), 404);
+}
+
+#[tokio::test]
+async fn equal_content_never_shares_a_validator_across_types() {
+    let fixture = Fixture::plain().await;
+    let cases = [
+        (json!(["a", "b"]), json!(["a,b"])),
+        (json!(1), json!("1")),
+        (Value::Null, json!("null")),
+    ];
+    for (index, (left, right)) in cases.into_iter().enumerate() {
+        let path = format!("/k/frame{index}");
+        let first = fixture.put(&path, &value_body(left, None)).await;
+        assert_eq!(status(&first), 201, "raw={first}");
+        let etag = header(&first, "ETag").unwrap().to_owned();
+        let second = fixture.put(&path, &value_body(right, None)).await;
+        assert_eq!(status(&second), 200, "raw={second}");
+        assert_ne!(
+            header(&second, "ETag"),
+            Some(etag.as_str()),
+            "different content must not reuse a validator"
+        );
+        let stale = fixture
+            .send(&request("GET", &path, &[("If-None-Match", &etag)], ""))
+            .await;
+        assert_eq!(status(&stale), 200, "old tag must not win, raw={stale}");
+    }
+    // A foreign validator is a false If-Match, never a silent success.
+    let foreign = fixture
+        .send(&request(
+            "PUT",
+            "/k/frame0",
+            &[("If-Match", "\"0000000000000000\"")],
+            &value_body(json!("x"), None),
+        ))
+        .await;
+    assert_eq!(status(&foreign), 412, "raw={foreign}");
+}
+
+#[tokio::test]
+async fn increments_reject_bad_values_and_keep_the_ttl() {
+    let fixture = Fixture::plain().await;
+    let set = fixture
+        .send(&request("POST", "/", &[], r#"["SET","txt","abc"]"#))
+        .await;
+    assert_eq!(status(&set), 200);
+    let bad = fixture
+        .send(&request("POST", "/", &[], r#"["INCR","txt"]"#))
+        .await;
+    assert_eq!(
+        json_body(&bad),
+        json!({ "error": "ERR value is not an integer" })
+    );
+
+    let with_ttl = fixture
+        .send(&request(
+            "POST",
+            "/",
+            &[],
+            r#"["SET","count","1","EX","100"]"#,
+        ))
+        .await;
+    assert_eq!(status(&with_ttl), 200);
+    let bumped = fixture
+        .send(&request("POST", "/", &[], r#"["INCR","count"]"#))
+        .await;
+    assert_eq!(json_body(&bumped), json!({ "result": 2 }));
+    let ttl = fixture
+        .send(&request("POST", "/", &[], r#"["TTL","count"]"#))
+        .await;
+    assert!(
+        json_body(&ttl)["result"].as_i64().unwrap_or(0) > 0,
+        "INCR must keep the expiry, raw={ttl}"
+    );
+
+    let huge = json!(["SET", "big", "9223372036854775807"]).to_string();
+    let seeded = fixture.send(&request("POST", "/", &[], &huge)).await;
+    assert_eq!(status(&seeded), 200);
+    let overflow = fixture
+        .send(&request("POST", "/", &[], r#"["INCR","big"]"#))
+        .await;
+    assert_eq!(
+        json_body(&overflow),
+        json!({ "error": "ERR increment or decrement would overflow" })
+    );
+    let still = fixture
+        .send(&request("POST", "/", &[], r#"["GET","big"]"#))
+        .await;
+    assert_eq!(
+        json_body(&still),
+        json!({ "result": "9223372036854775807" }),
+        "an overflowing increment must not rewrite the value"
+    );
+}
+
+#[tokio::test]
+async fn emptying_a_container_removes_the_key() {
+    let fixture = Fixture::plain().await;
+    let cases = [
+        (json!(["LPUSH", "k", "a"]), json!(["LPOP", "k"])),
+        (json!(["HSET", "k", "f", "v"]), json!(["HDEL", "k", "f"])),
+        (json!(["SADD", "k", "m"]), json!(["SREM", "k", "m"])),
+        (json!(["ZADD", "k", "1", "m"]), json!(["ZREM", "k", "m"])),
+    ];
+    for (create, empty) in cases {
+        let created = fixture
+            .send(&request("POST", "/", &[], &create.to_string()))
+            .await;
+        assert_eq!(status(&created), 200, "raw={created}");
+        let emptied = fixture
+            .send(&request("POST", "/", &[], &empty.to_string()))
+            .await;
+        assert_eq!(status(&emptied), 200, "raw={emptied}");
+        let exists = fixture
+            .send(&request("POST", "/", &[], r#"["EXISTS","k"]"#))
+            .await;
+        assert_eq!(json_body(&exists), json!({ "result": 0 }), "{empty}");
+        let kind = fixture
+            .send(&request("POST", "/", &[], r#"["TYPE","k"]"#))
+            .await;
+        assert_eq!(json_body(&kind), json!({ "result": "none" }), "{empty}");
+        let keys = fixture.get("/keys").await;
+        assert!(
+            !keys.contains("\"k\""),
+            "emptied key must vanish from /keys, raw={keys}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn command_reads_count_as_recent_use() {
+    let fixture = Fixture::start(Config {
+        max_entries: 2,
+        ..Config::tests()
+    })
+    .await;
+    for name in ["a", "b"] {
+        let raw = fixture
+            .put(&format!("/k/{name}"), &value_body(json!(1), None))
+            .await;
+        assert_eq!(status(&raw), 201, "raw={raw}");
+    }
+    let read = fixture
+        .send(&request("POST", "/", &[], r#"["GET","a"]"#))
+        .await;
+    assert_eq!(status(&read), 200, "raw={read}");
+    let third = fixture.put("/k/c", &value_body(json!(1), None)).await;
+    assert_eq!(status(&third), 201, "raw={third}");
+    assert_eq!(
+        status(&fixture.get("/k/b").await),
+        404,
+        "b was least recent"
+    );
+    assert_eq!(json_body(&fixture.get("/k/a").await), json!(1));
+}
+
+#[tokio::test]
+async fn delete_on_a_missing_key_fails_a_stale_date_precondition() {
+    let fixture = Fixture::plain().await;
+    let put = fixture.put("/k/gone", &value_body(json!(1), None)).await;
+    assert_eq!(status(&put), 201);
+    let removed = fixture.send(&request("DELETE", "/k/gone", &[], "")).await;
+    assert_eq!(status(&removed), 204, "raw={removed}");
+    let stale = fixture
+        .send(&request(
+            "DELETE",
+            "/k/gone",
+            &[("If-Unmodified-Since", "Thu, 01 Jan 1970 00:00:00 GMT")],
+            "",
+        ))
+        .await;
+    assert_eq!(
+        status(&stale),
+        412,
+        "a restrictive date must fail even when the key is gone, raw={stale}"
+    );
+    let plain_delete = fixture.send(&request("DELETE", "/k/gone", &[], "")).await;
+    assert_eq!(status(&plain_delete), 404, "raw={plain_delete}");
+}
+
+#[tokio::test]
+async fn no_op_commands_keep_the_recorded_validator() {
+    let fixture = Fixture::plain().await;
+    let put = fixture.put("/k/keep", &value_body(json!("v"), None)).await;
+    assert_eq!(status(&put), 201);
+    let since = header(&put, "Last-Modified").unwrap().to_owned();
+
+    // SETNX on an existing key changes nothing, so the date still guards it.
+    let no_op = fixture
+        .send(&request("POST", "/", &[], r#"["SETNX","keep","other"]"#))
+        .await;
+    assert_eq!(json_body(&no_op), json!({ "result": 0 }));
+    let stale = fixture
+        .send(&request(
+            "PUT",
+            "/k/keep",
+            &[("If-Unmodified-Since", "Thu, 01 Jan 1970 00:00:00 GMT")],
+            &value_body(json!("new"), None),
+        ))
+        .await;
+    assert_eq!(status(&stale), 412, "raw={stale}");
+
+    // MSET that only writes another key must not drop this one's validator.
+    let elsewhere = fixture
+        .send(&request("POST", "/", &[], r#"["MSET","other","1"]"#))
+        .await;
+    assert_eq!(status(&elsewhere), 200, "raw={elsewhere}");
+    let still_stale = fixture
+        .send(&request(
+            "PUT",
+            "/k/keep",
+            &[("If-Unmodified-Since", "Thu, 01 Jan 1970 00:00:00 GMT")],
+            &value_body(json!("new"), None),
+        ))
+        .await;
+    assert_eq!(status(&still_stale), 412, "raw={still_stale}");
+    let fresh = fixture
+        .send(&request(
+            "PUT",
+            "/k/keep",
+            &[("If-Unmodified-Since", &since)],
+            &value_body(json!("new"), None),
+        ))
+        .await;
+    assert_eq!(status(&fresh), 200, "raw={fresh}");
+}
+
+#[tokio::test]
+async fn the_entry_cap_holds_for_one_huge_command() {
+    let fixture = Fixture::start(Config {
+        max_entries: 10,
+        ..Config::tests()
+    })
+    .await;
+    let mset = json!(std::iter::once(json!("MSET"))
+        .chain((0..2000).flat_map(|index| [json!(format!("k{index}")), json!(index)]))
+        .collect::<Vec<Value>>());
+    let started = std::time::Instant::now();
+    let raw = fixture
+        .send(&request("POST", "/", &[], &mset.to_string()))
+        .await;
+    assert_eq!(status(&raw), 200, "raw={raw}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "eviction must not rescan per victim, took {:?}",
+        started.elapsed()
+    );
+    let health = fixture.get("/health").await;
+    assert!(
+        json_body(&health)["entries"].as_u64().unwrap_or(99) <= 10,
+        "raw={health}"
+    );
+}
+
+#[tokio::test]
+async fn a_flat_command_carries_the_same_argument_budget() {
+    let fixture = Fixture::plain().await;
+    let oversized = json!(std::iter::once(json!("MSET"))
+        .chain((0..MAX_BATCH_COMMANDS).flat_map(|index| [json!(format!("k{index}")), json!("v"),]))
+        .collect::<Vec<Value>>());
+    let raw = fixture
+        .send(&request("POST", "/", &[], &oversized.to_string()))
+        .await;
+    assert_eq!(status(&raw), 400, "raw={raw}");
+    assert_eq!(json_body(&raw), json!({"error": "ERR batch too large"}));
+
+    let legal = json!(std::iter::once(json!("MSET"))
+        .chain((0..1_000).flat_map(|index| [json!(format!("k{index}")), json!("v")]))
+        .collect::<Vec<Value>>());
+    let raw = fixture
+        .send(&request("POST", "/", &[], &legal.to_string()))
+        .await;
+    assert_eq!(status(&raw), 200, "raw={raw}");
+    assert_eq!(json_body(&raw), json!({"result": "OK"}));
 }

@@ -514,3 +514,41 @@ async fn two_requests_on_one_connection_stay_isolated() {
         "write and read on one connection disagree on the ETag"
     );
 }
+
+#[tokio::test]
+async fn malformed_commands_never_poison_the_shared_store() {
+    // One truncated command used to panic inside the locked store, poisoning the
+    // mutex; every later request then answered zero bytes. Fan them out to prove
+    // the failure cannot take the whole server down, in parallel or serial.
+    let fixture = Fixture::plain().await;
+    let addr = fixture.addr;
+    let raws = [
+        r#"["LPUSH"]"#,
+        r#"["HSET"]"#,
+        r#"["ZADD"]"#,
+        r#"["SADD"]"#,
+        r#"["SETEX"]"#,
+        r#"["INCRBY"]"#,
+        r#"["SET","k","v","EX","soon"]"#,
+        r#"["MSET"]"#,
+    ]
+    .iter()
+    .map(|command| request("POST", "/", &[], command))
+    .collect();
+    for raw in settle_all(spawn_all(addr, raws)).await {
+        assert_eq!(status(&raw), 200, "malformed command: {raw}");
+    }
+
+    let seeded = put_raw("/k/still-alive", "v");
+    let responses = settle_all(spawn_all(addr, vec![seeded])).await;
+    assert_eq!(status(&responses[0]), 201, "{}", responses[0]);
+    let health = request("GET", "/health", &[], "");
+    let writes = put_raw("/k/other", "w");
+    let reads = request("GET", "/k/still-alive", &[], "");
+    let responses = settle_all(spawn_all(addr, vec![health, writes, reads])).await;
+    assert_eq!(status(&responses[0]), 200, "{}", responses[0]);
+    assert_eq!(json_body(&responses[0])["status"], json!("ok"));
+    assert_eq!(status(&responses[1]), 201, "{}", responses[1]);
+    assert_eq!(status(&responses[2]), 200, "{}", responses[2]);
+    assert_eq!(json_body(&responses[2]), json!("v"));
+}

@@ -171,6 +171,8 @@ async fn admin_metrics_requires_admin_bearer() {
         ..Config::tests()
     })
     .await;
+    // A configured admin token guards the metrics payload on both paths; the
+    // general token must not reach counters the admin token was meant to hide.
     let normal = fixture
         .send(&request(
             "GET",
@@ -179,7 +181,28 @@ async fn admin_metrics_requires_admin_bearer() {
             "",
         ))
         .await;
-    assert_eq!(status(&normal), 200, "/metrics with normal token");
+    assert_eq!(
+        status(&normal),
+        401,
+        "/metrics with normal token while admin token is set"
+    );
+
+    let unauthenticated = fixture.get("/metrics").await;
+    assert_eq!(
+        status(&unauthenticated),
+        401,
+        "/metrics without a token while admin token is set"
+    );
+
+    let admin_on_metrics = fixture
+        .send(&request(
+            "GET",
+            "/metrics",
+            &[("Authorization", "Bearer adm")],
+            "",
+        ))
+        .await;
+    assert_eq!(status(&admin_on_metrics), 200, "/metrics with admin token");
 
     let normal_on_admin = fixture
         .send(&request(
@@ -253,14 +276,16 @@ async fn admin_metrics_matches_metrics_shape() {
         ..Config::tests()
     })
     .await;
-    let normal = fixture
+    let metrics = fixture
         .send(&request(
             "GET",
             "/metrics",
-            &[("Authorization", "Bearer s3cret")],
+            &[("Authorization", "Bearer adm")],
             "",
         ))
         .await;
+    assert_eq!(status(&metrics), 200, "/metrics needs the admin token too");
+
     let admin = fixture
         .send(&request(
             "GET",
@@ -269,7 +294,7 @@ async fn admin_metrics_matches_metrics_shape() {
             "",
         ))
         .await;
-    assert_eq!(json_body(&normal), json_body(&admin), "same JSON shape");
+    assert_eq!(json_body(&metrics), json_body(&admin), "same JSON shape");
 }
 
 #[tokio::test]
@@ -690,4 +715,31 @@ async fn throttling_precedes_auth() {
     }
     let limited = fixture.get("/metrics").await;
     assert_eq!(status(&limited), 429, "raw={limited}");
+}
+
+#[tokio::test]
+async fn admin_only_config_guards_both_metrics_paths() {
+    let fixture = Fixture::start(Config {
+        token: None,
+        admin_token: Some("adm".to_owned()),
+        ..Config::tests()
+    })
+    .await;
+    assert_eq!(
+        status(&fixture.get("/metrics").await),
+        401,
+        "the counters are not public just because only the admin token is set"
+    );
+    assert_eq!(status(&fixture.get("/admin/metrics").await), 401);
+    let guarded = fixture
+        .send(&request(
+            "GET",
+            "/metrics",
+            &[("Authorization", "Bearer adm")],
+            "",
+        ))
+        .await;
+    assert_eq!(status(&guarded), 200, "admin token still opens /metrics");
+    // The rest of the public face stays open when only the admin token is set.
+    assert_eq!(status(&fixture.get("/health").await), 200);
 }

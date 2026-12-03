@@ -89,10 +89,12 @@ impl Config {
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(0),
             ),
+            // A finite default keeps one huge request from growing the store
+            // without bound; set the variable to 0 for an unlimited fixture.
             max_entries: std::env::var("WALSY_MAX_ENTRIES")
                 .ok()
                 .and_then(|value| value.parse().ok())
-                .unwrap_or(0),
+                .unwrap_or(100_000),
         }
     }
 }
@@ -129,6 +131,14 @@ fn live(entry: &Entry) -> bool {
     }
 }
 
+// An expiry far in the future must fail as a bad request, not overflow `Instant`
+// and take the connection task down with it.
+fn deadline(duration: Duration) -> Result<Instant, String> {
+    Instant::now()
+        .checked_add(duration)
+        .ok_or_else(|| "ERR invalid expire time".to_owned())
+}
+
 fn read<'a>(state: &'a mut State, name: &str) -> Option<&'a mut Entry> {
     let expired = state.map.get(name).is_some_and(|entry| !live(entry));
     if expired {
@@ -144,15 +154,34 @@ fn forget(state: &mut State, name: &str) {
     state.recency.remove(name);
 }
 
+// Emptying a container removes the key, so an absent key and an emptied one
+// answer alike.
+fn drop_if_empty(state: &mut State, name: &str) {
+    let empty = state.map.get(name).is_some_and(|entry| match &entry.value {
+        Value::Array(items) => items.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+        _ => false,
+    });
+    if empty {
+        state.map.remove(name);
+        forget(state, name);
+    }
+}
+
 // Keys written by a command, so the REST face can drop stale validators and
 // recency. Reads and no-op lookups are absent; expiry paths invalidate in place.
 fn mutation_keys(name: &str, args: &[Value]) -> Vec<String> {
     match name {
         "SET" | "SETNX" | "SETEX" | "GETSET" | "APPEND" | "INCR" | "DECR" | "INCRBY" | "DECRBY"
         | "LPUSH" | "RPUSH" | "LPOP" | "RPOP" | "HSET" | "HMSET" | "HDEL" | "SADD" | "SREM"
-        | "ZADD" | "ZREM" => vec![key(args, 1)],
-        "MSET" => (1..args.len()).step_by(2).map(|i| key(args, i)).collect(),
-        "DEL" => args[1..]
+        | "ZADD" | "ZREM" | "EXPIRE" | "PERSIST" => vec![key(args, 1)],
+        "MSET" => (1..args.len().saturating_sub(1))
+            .step_by(2)
+            .map(|i| key(args, i))
+            .collect(),
+        "DEL" => args
+            .get(1..)
+            .unwrap_or_default()
             .iter()
             .filter_map(Value::as_str)
             .map(str::to_owned)
@@ -229,23 +258,51 @@ fn range_bounds(length: usize, start: Value, stop: Value) -> (usize, usize) {
     (start as usize, stop.min(len - 1) as usize + 1)
 }
 
-fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
+fn dispatch(store: &Store, args: &[Value], max_entries: usize) -> Result<Value, String> {
     let name = args
         .first()
         .and_then(Value::as_str)
         .ok_or("ERR missing command")?
         .to_uppercase();
-    let mut data = store.lock().unwrap();
+    let mut data = store.lock().unwrap_or_else(|poison| poison.into_inner());
     let result = run_command(&mut data, &name, args);
+    let keys = mutation_keys(&name, args);
+    // A failed or no-op command must not drop a validator the REST face recorded;
+    // only a command that actually changed a key invalidates its meta and recency.
+    let wrote = match (name.as_str(), &result) {
+        (_, Err(_)) => false,
+        ("SETNX", Ok(value)) => value.as_i64() == Some(1),
+        ("HDEL" | "SREM" | "ZREM" | "EXPIRE" | "PERSIST", Ok(value)) => {
+            value.as_i64().unwrap_or(0) > 0
+        }
+        ("LPOP" | "RPOP", Ok(value)) => !value.is_null(),
+        // A command that names keys in the write list is a write.
+        _ => !keys.is_empty(),
+    };
     // Every command-face write invalidates the cached validator and recency in
     // the same critical section that mutates the map, then restamps recency so
     // eviction still sees the key.
-    for touched in mutation_keys(&name, args) {
-        forget(&mut data, &touched);
+    if wrote {
+        for touched in &keys {
+            forget(&mut data, touched);
+            if data.contains_key(touched) {
+                touch(&mut data, touched);
+            }
+        }
+    } else if matches!(
+        name.as_str(),
+        "GET" | "HGET" | "LLEN" | "HLEN" | "SCARD" | "ZCARD" | "TYPE" | "TTL"
+    ) {
+        // A read through the command face is a use for eviction too, so the
+        // victim is the key nobody actually looked at.
+        let touched = key(args, 1);
         if data.contains_key(&touched) {
             touch(&mut data, &touched);
         }
     }
+    // Keep the entry cap even in the middle of a batch, so one huge request
+    // cannot hold far more keys than the configured bound.
+    evict(&mut data, max_entries);
     result
 }
 
@@ -263,19 +320,22 @@ fn run_command(data: &mut State, name: &str, args: &[Value]) -> Result<Value, St
             let mut expires = None;
             let mut index = 3;
             while index < args.len() {
-                match args[index].as_str().unwrap_or("").to_uppercase().as_str() {
+                let option = args[index].as_str().unwrap_or("").to_uppercase();
+                match option.as_str() {
                     "EX" => {
-                        expires = Some(
-                            Instant::now()
-                                + Duration::from_secs(as_uint(&args[index + 1]).unwrap_or(0)),
-                        );
+                        let seconds = args
+                            .get(index + 1)
+                            .and_then(as_uint)
+                            .ok_or("ERR syntax error")?;
+                        expires = Some(deadline(Duration::from_secs(seconds))?);
                         index += 2;
                     }
                     "PX" => {
-                        expires = Some(
-                            Instant::now()
-                                + Duration::from_millis(as_uint(&args[index + 1]).unwrap_or(0)),
-                        );
+                        let millis = args
+                            .get(index + 1)
+                            .and_then(as_uint)
+                            .ok_or("ERR syntax error")?;
+                        expires = Some(deadline(Duration::from_millis(millis))?);
                         index += 2;
                     }
                     _ => index += 1,
@@ -306,12 +366,13 @@ fn run_command(data: &mut State, name: &str, args: &[Value]) -> Result<Value, St
             }
         }
         "SETEX" => {
-            let seconds = args.get(2).and_then(as_uint).unwrap_or(0);
+            let seconds = args.get(2).and_then(as_uint).ok_or("ERR syntax error")?;
+            let expires = deadline(Duration::from_secs(seconds))?;
             data.insert(
                 key(args, 1),
                 Entry {
                     value: arg(args, 3),
-                    expires: Some(Instant::now() + Duration::from_secs(seconds)),
+                    expires: Some(expires),
                 },
             );
             json!("OK")
@@ -410,26 +471,38 @@ fn run_command(data: &mut State, name: &str, args: &[Value]) -> Result<Value, St
             {
                 "INCR" => 1,
                 "DECR" => -1,
-                "INCRBY" => args.get(2).and_then(as_int).unwrap_or(0),
-                _ => -(args.get(2).and_then(as_int).unwrap_or(0)),
+                // A non-numeric step is an error, not a silent zero increment.
+                "INCRBY" => args
+                    .get(2)
+                    .and_then(as_int)
+                    .ok_or("ERR value is not an integer")?,
+                _ => -args
+                    .get(2)
+                    .and_then(as_int)
+                    .ok_or("ERR value is not an integer")?,
             };
-            let current = integer(read(data, &name).map(|entry| &*entry)).unwrap_or(0);
-            let next = current + delta;
+            let current = integer(read(data, &name).map(|entry| &*entry))?;
+            let next = current
+                .checked_add(delta)
+                .ok_or("ERR increment or decrement would overflow")?;
+            // `read` keeps the entry alive, so its expiry survives the rewrite.
+            let expires = data.get(&name).and_then(|entry| entry.expires);
             data.insert(
                 name,
                 Entry {
                     value: json!(next),
-                    expires: None,
+                    expires,
                 },
             );
             json!(next)
         }
         "EXPIRE" => {
             let name = key(args, 1);
-            let seconds = args.get(2).and_then(as_uint).unwrap_or(0);
+            let seconds = args.get(2).and_then(as_uint).ok_or("ERR syntax error")?;
+            let expires = deadline(Duration::from_secs(seconds))?;
             match read(data, &name) {
                 Some(entry) => {
-                    entry.expires = Some(Instant::now() + Duration::from_secs(seconds));
+                    entry.expires = Some(expires);
                     json!(1)
                 }
                 None => json!(0),
@@ -497,7 +570,7 @@ fn run_command(data: &mut State, name: &str, args: &[Value]) -> Result<Value, St
                 .value
                 .as_array_mut()
                 .ok_or("ERR value is not a list")?;
-            for item in &args[2..] {
+            for item in args.get(2..).unwrap_or_default() {
                 if name == "LPUSH" {
                     list.insert(0, item.clone());
                 } else {
@@ -508,18 +581,22 @@ fn run_command(data: &mut State, name: &str, args: &[Value]) -> Result<Value, St
         }
         "LPOP" | "RPOP" => {
             let key = key(args, 1);
-            let Some(list) = read(data, &key).and_then(|entry| entry.value.as_array_mut()) else {
-                return Ok(Value::Null);
-            };
-            let popped = if name == "LPOP" {
-                list.first().cloned()
-            } else {
-                list.pop()
-            };
-            if name == "LPOP" && popped.is_some() {
-                list.remove(0);
-            }
-            popped.unwrap_or(Value::Null)
+            let popped = read(data, &key)
+                .and_then(|entry| entry.value.as_array_mut())
+                .map(|list| {
+                    let popped = if name == "LPOP" {
+                        list.first().cloned()
+                    } else {
+                        list.pop()
+                    };
+                    if name == "LPOP" && popped.is_some() {
+                        list.remove(0);
+                    }
+                    popped.unwrap_or(Value::Null)
+                })
+                .unwrap_or(Value::Null);
+            drop_if_empty(data, &key);
+            popped
         }
         "LLEN" => json!(read(data, &key(args, 1))
             .and_then(|entry| entry.value.as_array().map(Vec::len))
@@ -569,7 +646,8 @@ fn run_command(data: &mut State, name: &str, args: &[Value]) -> Result<Value, St
             })
             .unwrap_or(Value::Null),
         "HMGET" => Value::Array(
-            args[2..]
+            args.get(2..)
+                .unwrap_or_default()
                 .iter()
                 .map(|field| {
                     as_hash(read(data, &key(args, 1)))
@@ -583,7 +661,9 @@ fn run_command(data: &mut State, name: &str, args: &[Value]) -> Result<Value, St
             Value::Object(hash.clone())
         }),
         "HDEL" => {
-            let fields: Vec<String> = args[2..]
+            let fields: Vec<String> = args
+                .get(2..)
+                .unwrap_or_default()
                 .iter()
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
@@ -596,6 +676,7 @@ fn run_command(data: &mut State, name: &str, args: &[Value]) -> Result<Value, St
                 .iter()
                 .filter(|field| hash.remove(field.as_str()).is_some())
                 .count();
+            drop_if_empty(data, &key);
             json!(removed)
         }
         "HLEN" => json!(as_hash(read(data, &key(args, 1))).map_or(0, |hash| hash.len())),
@@ -612,7 +693,7 @@ fn run_command(data: &mut State, name: &str, args: &[Value]) -> Result<Value, St
             });
             let set = entry.value.as_array_mut().ok_or("ERR value is not a set")?;
             let mut added = 0;
-            for item in &args[2..] {
+            for item in args.get(2..).unwrap_or_default() {
                 if !set.contains(item) {
                     set.push(item.clone());
                     added += 1;
@@ -621,7 +702,9 @@ fn run_command(data: &mut State, name: &str, args: &[Value]) -> Result<Value, St
             json!(added)
         }
         "SREM" => {
-            let members: Vec<String> = args[2..]
+            let members: Vec<String> = args
+                .get(2..)
+                .unwrap_or_default()
                 .iter()
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
@@ -641,6 +724,7 @@ fn run_command(data: &mut State, name: &str, args: &[Value]) -> Result<Value, St
                 }
                 keep
             });
+            drop_if_empty(data, &key);
             json!(removed)
         }
         "SMEMBERS" => read(data, &key(args, 1))
@@ -683,7 +767,9 @@ fn run_command(data: &mut State, name: &str, args: &[Value]) -> Result<Value, St
             })
             .unwrap_or(Value::Null),
         "ZREM" => {
-            let members: Vec<String> = args[2..]
+            let members: Vec<String> = args
+                .get(2..)
+                .unwrap_or_default()
                 .iter()
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
@@ -697,6 +783,7 @@ fn run_command(data: &mut State, name: &str, args: &[Value]) -> Result<Value, St
                 .iter()
                 .filter(|member| scores.remove(member.as_str()).is_some())
                 .count();
+            drop_if_empty(data, &key);
             json!(removed)
         }
         "ZCARD" => json!(as_hash(read(data, &key(args, 1))).map_or(0, |hash| hash.len())),
@@ -776,13 +863,13 @@ fn matches(name: &str, pattern: &str) -> bool {
     p == pattern.len()
 }
 
-fn run_batch(store: &Store, body: &Value) -> Value {
+fn run_batch(store: &Store, body: &Value, max_entries: usize) -> Value {
     let commands = body.as_array().cloned().unwrap_or_default();
     if commands.first().is_some_and(Value::is_array) {
         let entries = commands
             .iter()
             .map(|command| match command.as_array() {
-                Some(args) => match dispatch(store, args) {
+                Some(args) => match dispatch(store, args, max_entries) {
                     Ok(result) => json!({ "result": result }),
                     Err(error) => json!({ "error": error }),
                 },
@@ -791,7 +878,7 @@ fn run_batch(store: &Store, body: &Value) -> Value {
             .collect::<Vec<Value>>();
         json!({ "result": entries })
     } else {
-        match dispatch(store, &commands) {
+        match dispatch(store, &commands, max_entries) {
             Ok(result) => json!({ "result": result }),
             Err(error) => json!({ "error": error }),
         }
@@ -965,23 +1052,41 @@ fn hash_value(value: &Value, hash: &mut u64) {
             *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
+    // Type tag plus length frames every scalar and element, so `1` and `"1"`,
+    // `null` and `"null"`, `["a","b"]` and `["a,b"]` cannot share a digest.
     match value {
-        Value::Null => mix(b"null", hash),
-        Value::Bool(flag) => mix(if *flag { b"true" } else { b"false" }, hash),
-        Value::Number(number) => mix(number.to_string().as_bytes(), hash),
-        Value::String(text) => mix(text.as_bytes(), hash),
+        Value::Null => {
+            mix(b"N", hash);
+        }
+        Value::Bool(flag) => {
+            mix(b"B", hash);
+            mix(&[u8::from(*flag)], hash);
+        }
+        Value::Number(number) => {
+            mix(b"D", hash);
+            let text = number.to_string();
+            mix(&(text.len() as u64).to_le_bytes(), hash);
+            mix(text.as_bytes(), hash);
+        }
+        Value::String(text) => {
+            mix(b"S", hash);
+            mix(&(text.len() as u64).to_le_bytes(), hash);
+            mix(text.as_bytes(), hash);
+        }
         Value::Array(items) => {
+            mix(b"A", hash);
+            mix(&(items.len() as u64).to_le_bytes(), hash);
             for item in items {
                 hash_value(item, hash);
-                mix(b",", hash);
             }
         }
         Value::Object(fields) => {
+            mix(b"O", hash);
+            mix(&(fields.len() as u64).to_le_bytes(), hash);
             for (name, field) in fields {
+                mix(&(name.len() as u64).to_le_bytes(), hash);
                 mix(name.as_bytes(), hash);
-                mix(b":", hash);
                 hash_value(field, hash);
-                mix(b",", hash);
             }
         }
     }
@@ -1191,7 +1296,7 @@ fn limited(limiter: &Limiter, peer: Option<SocketAddr>, limit: u32) -> bool {
     let Some(peer) = peer else {
         return false;
     };
-    let mut bucket = limiter.lock().unwrap();
+    let mut bucket = limiter.lock().unwrap_or_else(|poison| poison.into_inner());
     let now = Instant::now();
     let entry = bucket.entry(peer.ip()).or_insert((now, 0));
     if now.duration_since(entry.0) >= Duration::from_secs(1) {
@@ -1212,22 +1317,38 @@ fn evict(state: &mut State, max_entries: usize) {
         return;
     }
     // Recency holds at most one tick per live key, so memory stays bounded no
-    // matter how many hits arrive. The least recently touched key is scanned on
-    // demand; a missing recency (command-face write) falls back to any key.
-    while state.map.len() > max_entries {
-        let victim = state
-            .recency
-            .iter()
-            .filter(|(name, _)| state.map.contains_key(name.as_str()))
-            .min_by_key(|(_, tick)| *tick)
-            .map(|(name, _)| name.clone())
-            .or_else(|| state.map.keys().next().cloned());
-        let Some(victim) = victim else {
-            break;
-        };
-        state.map.remove(&victim);
-        state.meta.remove(&victim);
-        state.recency.remove(&victim);
+    // matter how many hits arrive. One pass picks every victim at once instead
+    // of rescanning the whole map per evicted key.
+    if state.map.len() <= max_entries {
+        return;
+    }
+    let excess = state.map.len() - max_entries;
+    let mut victims: Vec<(u64, String)> = state
+        .recency
+        .iter()
+        .filter(|(name, _)| state.map.contains_key(name.as_str()))
+        .map(|(name, tick)| (*tick, name.clone()))
+        .collect();
+    let tracked = victims.len();
+    if tracked < excess {
+        // Keys written on the command face have no recency entry; any of them
+        // is a valid victim once the tracked ones run out.
+        victims.extend(
+            state
+                .map
+                .keys()
+                .filter(|name| !state.recency.contains_key(name.as_str()))
+                .map(|name| (0, name.clone())),
+        );
+    }
+    if victims.len() > excess {
+        victims.select_nth_unstable_by_key(excess - 1, |(tick, _)| *tick);
+        victims.truncate(excess);
+    }
+    for (_, victim) in &victims {
+        state.map.remove(victim);
+        state.meta.remove(victim);
+        state.recency.remove(victim);
         state.metrics.evictions += 1;
     }
 }
@@ -1284,21 +1405,26 @@ fn command(store: &Store, request: &Request, config: &Config) -> Response {
     let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
         return Response::json(400, json!({ "error": "invalid json" }));
     };
-    // Reject an oversized batch up front, before any command runs.
+    // Reject an oversized batch up front, before any command runs. A flat
+    // command carries the same argument budget, so one huge argument list is
+    // not a free pass around the cap.
     if let Some(commands) = body.as_array() {
-        if commands.first().is_some_and(Value::is_array) && commands.len() > MAX_BATCH_COMMANDS {
+        let batch = commands.first().is_some_and(Value::is_array);
+        let arguments = if batch {
+            commands.len()
+        } else {
+            commands.len().saturating_sub(1)
+        };
+        if arguments > MAX_BATCH_COMMANDS {
             return Response::json(400, json!({ "error": "ERR batch too large" }));
         }
     }
-    let result = run_batch(store, &body);
-    if config.max_entries > 0 {
-        evict(&mut store.lock().unwrap(), config.max_entries);
-    }
+    let result = run_batch(store, &body, config.max_entries);
     Response::json(200, result)
 }
 
 fn metrics(store: &Store) -> Value {
-    let state = store.lock().unwrap();
+    let state = store.lock().unwrap_or_else(|poison| poison.into_inner());
     let metrics = &state.metrics;
     let entries = state.map.values().filter(|entry| live(entry)).count();
     let ratio = |part: u64, whole: u64| {
@@ -1356,7 +1482,7 @@ fn put(store: &Store, name: &str, request: &Request, config: &Config) -> Respons
         },
         None => None,
     };
-    let mut state = store.lock().unwrap();
+    let mut state = store.lock().unwrap_or_else(|poison| poison.into_inner());
     let existing = state.map.get(name).is_some_and(live);
     if let Some(list) = request.header("if-match") {
         let current = meta_for(&mut state, name).filter(|_| existing);
@@ -1378,7 +1504,13 @@ fn put(store: &Store, name: &str, request: &Request, config: &Config) -> Respons
             }
         }
     }
-    let expires = ttl_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let expires = match ttl_ms {
+        Some(ms) => match deadline(Duration::from_millis(ms)) {
+            Ok(at) => Some(at),
+            Err(_) => return Response::json(400, json!({ "error": "invalid ttl_ms" })),
+        },
+        None => None,
+    };
     // Content-seeded only: the same body always yields the same validator, so
     // If-None-Match revalidation stays correct across writes and reads.
     let content = fnv(&value, 0);
@@ -1411,7 +1543,7 @@ fn put(store: &Store, name: &str, request: &Request, config: &Config) -> Respons
 
 fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> Response {
     let now = Instant::now();
-    let mut state = store.lock().unwrap();
+    let mut state = store.lock().unwrap_or_else(|poison| poison.into_inner());
     let Some((value, expires)) = state
         .map
         .get(name)
@@ -1528,7 +1660,7 @@ fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> R
 }
 
 fn delete(store: &Store, name: &str, request: &Request) -> Response {
-    let mut state = store.lock().unwrap();
+    let mut state = store.lock().unwrap_or_else(|poison| poison.into_inner());
     // RFC 9110 13.2: preconditions apply to DELETE as well, so a stale client
     // cannot silently remove a newer write.
     let existing = state.map.get(name).is_some_and(live);
@@ -1538,10 +1670,11 @@ fn delete(store: &Store, name: &str, request: &Request) -> Response {
             return precondition_failed();
         }
     } else if request.header("if-unmodified-since").is_some() {
-        if let Some(meta) = meta_for(&mut state, name).filter(|_| existing) {
-            if !unmodified_ok(request, meta.modified) {
-                return precondition_failed();
-            }
+        // A restrictive date on a DELETE fails even when the key is gone: the
+        // client cannot tell "never existed" from "someone already removed it".
+        let current = meta_for(&mut state, name).filter(|_| existing);
+        if !current.is_some_and(|meta| unmodified_ok(request, meta.modified)) {
+            return precondition_failed();
         }
     }
     // If-None-Match is false when the tag does not match, so any match means
@@ -1576,7 +1709,7 @@ fn list_keys(store: &Store, request: &Request) -> Response {
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(100)
         .min(1_000);
-    let state = store.lock().unwrap();
+    let state = store.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut keys: Vec<&str> = state
         .map
         .iter()
@@ -1591,7 +1724,7 @@ fn list_keys(store: &Store, request: &Request) -> Response {
 }
 
 fn health(store: &Store) -> Response {
-    let state = store.lock().unwrap();
+    let state = store.lock().unwrap_or_else(|poison| poison.into_inner());
     let entries = state.map.values().filter(|entry| live(entry)).count();
     drop(state);
     let mut response = Response::json(200, json!({ "status": "ok", "entries": entries }));
@@ -1640,7 +1773,10 @@ fn unauthorized(config: &Config, request: &Request) -> bool {
                 .is_some_and(|given| token_eq(given, wanted))
         })
     };
-    if request.path == "/admin/metrics" {
+    // The admin surface and the public metrics route share one payload, so the
+    // admin token guards both whenever it is configured; without one the normal
+    // token path keeps /metrics reachable.
+    if request.path == "/admin/metrics" || request.path == "/metrics" {
         if let Some(admin) = &config.admin_token {
             return !bearer(admin);
         }
@@ -1897,7 +2033,11 @@ async fn serve(mut stream: TcpStream, store: Store, config: Arc<Config>, limiter
         // Rate limiting and auth run before the body is read, so they cannot be
         // bypassed by an unauthenticated or throttled caller.
         if limited(&limiter, peer, config.rate_limit) {
-            store.lock().unwrap().metrics.rate_limited += 1;
+            store
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .metrics
+                .rate_limited += 1;
             let mut response = Response::json(429, json!({ "error": "too many requests" }));
             response.header("Retry-After", "1");
             return reject(&mut stream, &response).await;

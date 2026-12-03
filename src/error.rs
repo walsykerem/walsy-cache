@@ -55,18 +55,31 @@ pub(crate) fn url_error(url: &str) -> WalsyError {
     ))
 }
 
+/// Longest server body echoed back in an error; keeps a multi-megabyte
+/// response from becoming part of the caller-visible message.
+const BODY_LIMIT: usize = 200;
+
+fn truncate_body(body: &str) -> String {
+    if body.chars().count() > BODY_LIMIT {
+        format!("{}...", body.chars().take(BODY_LIMIT).collect::<String>())
+    } else {
+        body.to_owned()
+    }
+}
+
 pub(crate) fn status_error(code: u16, body: &str, command: &str) -> WalsyError {
     WalsyError::Status {
         code,
-        message: format!("status {code}: {body}, command was: {command}"),
+        message: format!(
+            "status {code}: {}, command was: {command}",
+            truncate_body(body)
+        ),
     }
 }
 
 pub(crate) fn json_parse_error(body: &str) -> WalsyError {
-    let truncated = if body.chars().count() > 200 {
-        format!("{}...", body.chars().take(200).collect::<String>())
-    } else {
-        body.to_owned()
-    };
-    WalsyError::Json(format!("Unable to parse response body: {truncated}"))
+    WalsyError::Json(format!(
+        "Unable to parse response body: {}",
+        truncate_body(body)
+    ))
 }
