@@ -1,0 +1,62 @@
+use std::fmt;
+
+/// Error returned by the client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WalsyError {
+    /// An error reported by the server or by the client itself.
+    Message(String),
+    /// The configured base URL is not valid.
+    Url(String),
+    /// The response body was not valid JSON.
+    Json(String),
+}
+
+impl WalsyError {
+    pub fn message<S: Into<String>>(message: S) -> Self {
+        Self::Message(message.into())
+    }
+
+    /// The error text without any type prefix.
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Message(m) | Self::Url(m) | Self::Json(m) => m,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Message(_) => "WalsyError",
+            Self::Url(_) => "UrlError",
+            Self::Json(_) => "WalsyJSONParseError",
+        }
+    }
+}
+
+impl fmt::Display for WalsyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.text())
+    }
+}
+
+impl std::error::Error for WalsyError {}
+
+impl From<serde_json::Error> for WalsyError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error.to_string())
+    }
+}
+
+pub(crate) fn url_error(url: &str) -> WalsyError {
+    WalsyError::Url(format!(
+        "Walsy client was passed an invalid URL. You should pass a URL starting with https. Received: \"{url}\". "
+    ))
+}
+
+pub(crate) fn json_parse_error(body: &str) -> WalsyError {
+    let truncated = if body.chars().count() > 200 {
+        format!("{}...", body.chars().take(200).collect::<String>())
+    } else {
+        body.to_owned()
+    };
+    WalsyError::Json(format!("Unable to parse response body: {truncated}"))
+}

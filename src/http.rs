@@ -1,0 +1,736 @@
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::Engine;
+use futures_util::future::BoxFuture;
+use futures_util::StreamExt;
+use serde_json::{Map, Value};
+
+use crate::command::MessageHandler;
+use crate::error::{json_parse_error, url_error, WalsyError};
+
+const MAX_BUFFER_SIZE: usize = 1024 * 1024;
+
+// Header names carry the crate's own brand; the endpoint reads the same slots.
+const ENCODING_HEADER: &str = "Walsy-Encoding";
+const SYNC_TOKEN_HEADER: &str = "Walsy-Sync-Token";
+const TELEMETRY_SDK_HEADER: &str = "Walsy-Telemetry-Sdk";
+const TELEMETRY_RUNTIME_HEADER: &str = "Walsy-Telemetry-Runtime";
+const TELEMETRY_PLATFORM_HEADER: &str = "Walsy-Telemetry-Platform";
+const TELEMETRY_RETRY_HEADER: &str = "Walsy-Telemetry-Retry";
+
+pub type Headers = Vec<(String, String)>;
+
+/// A request sent through a [`Requester`].
+#[derive(Clone)]
+pub struct Request {
+    pub body: Value,
+    pub path: Option<Vec<String>>,
+    pub headers: Option<Headers>,
+    pub on_message: Option<MessageHandler>,
+    pub streaming: bool,
+    pub cancelled: Option<Arc<AtomicBool>>,
+}
+
+pub struct Response {
+    pub result: Option<Value>,
+    pub error: Option<String>,
+}
+
+/// Anything that can send requests. Implement it to plug in a custom transport.
+#[async_trait]
+pub trait Requester: Send + Sync {
+    async fn request(&self, req: Request) -> Result<Response, WalsyError>;
+
+    fn sync_token(&self) -> Option<String> {
+        None
+    }
+
+    fn set_sync_token(&self, _token: Option<String>) {}
+
+    fn set_read_your_writes(&self, _enabled: bool) {}
+
+    fn merge_telemetry(&self, _telemetry: Telemetry) {}
+}
+
+/// A middleware layer. It gets the request and the next layer of the chain.
+pub type MiddlewareFn = Arc<
+    dyn Fn(Request, Arc<dyn Requester>) -> BoxFuture<'static, Result<Response, WalsyError>>
+        + Send
+        + Sync,
+>;
+
+/// Handle used to register middleware on a client.
+#[derive(Clone, Default)]
+pub struct MiddlewareHook {
+    middlewares: Arc<Mutex<Vec<MiddlewareFn>>>,
+}
+
+impl MiddlewareHook {
+    pub fn push(&self, middleware: MiddlewareFn) {
+        self.middlewares.lock().unwrap().push(middleware);
+    }
+
+    fn layers(&self) -> Vec<MiddlewareFn> {
+        self.middlewares.lock().unwrap().clone()
+    }
+}
+
+/// A requester that runs the registered middleware before the transport.
+pub struct MiddlewareClient {
+    inner: Arc<dyn Requester>,
+    hook: MiddlewareHook,
+}
+
+impl MiddlewareClient {
+    pub fn new(inner: Arc<dyn Requester>, hook: MiddlewareHook) -> Self {
+        Self { inner, hook }
+    }
+}
+
+#[async_trait]
+impl Requester for MiddlewareClient {
+    async fn request(&self, req: Request) -> Result<Response, WalsyError> {
+        let mut layers = self.hook.layers();
+        // The layer registered last wraps the earlier ones.
+        layers.reverse();
+        run_chain(layers, req, self.inner.clone()).await
+    }
+
+    fn sync_token(&self) -> Option<String> {
+        self.inner.sync_token()
+    }
+
+    fn set_sync_token(&self, token: Option<String>) {
+        self.inner.set_sync_token(token)
+    }
+
+    fn set_read_your_writes(&self, enabled: bool) {
+        self.inner.set_read_your_writes(enabled)
+    }
+
+    fn merge_telemetry(&self, telemetry: Telemetry) {
+        self.inner.merge_telemetry(telemetry)
+    }
+}
+
+async fn run_chain(
+    layers: Vec<MiddlewareFn>,
+    req: Request,
+    next: Arc<dyn Requester>,
+) -> Result<Response, WalsyError> {
+    match layers.split_first() {
+        None => next.request(req).await,
+        Some((first, rest)) => {
+            let layer = Arc::new(ChainRequester {
+                layers: rest.to_vec(),
+                next,
+            });
+            first(req, layer).await
+        }
+    }
+}
+
+struct ChainRequester {
+    layers: Vec<MiddlewareFn>,
+    next: Arc<dyn Requester>,
+}
+
+#[async_trait]
+impl Requester for ChainRequester {
+    async fn request(&self, req: Request) -> Result<Response, WalsyError> {
+        run_chain(self.layers.clone(), req, self.next.clone()).await
+    }
+
+    fn sync_token(&self) -> Option<String> {
+        self.next.sync_token()
+    }
+
+    fn set_sync_token(&self, token: Option<String>) {
+        self.next.set_sync_token(token)
+    }
+
+    fn set_read_your_writes(&self, enabled: bool) {
+        self.next.set_read_your_writes(enabled)
+    }
+
+    fn merge_telemetry(&self, telemetry: Telemetry) {
+        self.next.merge_telemetry(telemetry)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Telemetry {
+    pub sdk: Option<String>,
+    pub platform: Option<String>,
+    pub runtime: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResponseEncoding {
+    #[default]
+    Plain,
+    Base64,
+}
+
+#[derive(Default)]
+pub enum RetryConfig {
+    #[default]
+    Default,
+    Disabled,
+    Custom {
+        retries: u32,
+        backoff: Arc<dyn Fn(u32) -> u64 + Send + Sync>,
+    },
+}
+
+/// Transport configuration. The `cache` setting of the browser/Node fetch API
+/// has no meaning for this transport, so it is not modelled here.
+#[derive(Clone)]
+pub struct HttpClientConfig {
+    pub base_url: String,
+    pub headers: Headers,
+    pub retry: RetryConfig,
+    pub response_encoding: ResponseEncoding,
+    pub read_your_writes: bool,
+    pub keep_alive: bool,
+}
+
+impl Default for HttpClientConfig {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            headers: Headers::new(),
+            retry: RetryConfig::Default,
+            response_encoding: ResponseEncoding::Plain,
+            read_your_writes: true,
+            keep_alive: true,
+        }
+    }
+}
+
+impl Clone for RetryConfig {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Default => Self::Default,
+            Self::Disabled => Self::Disabled,
+            Self::Custom { retries, backoff } => Self::Custom {
+                retries: *retries,
+                backoff: backoff.clone(),
+            },
+        }
+    }
+}
+
+pub struct HttpClient {
+    base_url: String,
+    headers: Arc<Mutex<Headers>>,
+    client: reqwest::Client,
+    retry_attempts: u32,
+    retry_backoff: Arc<dyn Fn(u32) -> u64 + Send + Sync>,
+    response_encoding: ResponseEncoding,
+    read_your_writes: AtomicBool,
+    has_credentials: bool,
+    sync_token: Arc<Mutex<String>>,
+}
+
+impl HttpClient {
+    pub fn new(config: HttpClientConfig) -> Result<Self, WalsyError> {
+        let base_url = config
+            .base_url
+            .strip_suffix('/')
+            .unwrap_or(&config.base_url)
+            .to_owned();
+        if !base_url.is_empty() && !is_valid_url(&base_url) {
+            return Err(url_error(&base_url));
+        }
+
+        let mut headers: Headers = vec![("Content-Type".into(), "application/json".into())];
+        for (key, value) in config.headers {
+            if let Some(existing) = headers
+                .iter_mut()
+                .find(|(name, _)| name.eq_ignore_ascii_case(&key))
+            {
+                existing.1 = value;
+            } else {
+                headers.push((key, value));
+            }
+        }
+
+        let has_credentials = !base_url.is_empty() && authorization_token(&headers).is_some();
+
+        // The source client assigns this unconditionally, overriding a caller value.
+        if config.response_encoding == ResponseEncoding::Base64 {
+            headers.retain(|(name, _)| !name.eq_ignore_ascii_case(ENCODING_HEADER));
+            headers.push((ENCODING_HEADER.into(), "base64".into()));
+        }
+
+        let (retry_attempts, retry_backoff): (u32, Arc<dyn Fn(u32) -> u64 + Send + Sync>) =
+            match config.retry {
+                RetryConfig::Disabled => (0, Arc::new(|_| 0)),
+                RetryConfig::Default => (5, Arc::new(|count| ((count as f64).exp() * 50.0) as u64)),
+                RetryConfig::Custom { retries, backoff } => (retries, backoff),
+            };
+
+        let client = reqwest::Client::builder()
+            .pool_idle_timeout(if config.keep_alive {
+                Some(Duration::from_secs(90))
+            } else {
+                // `None` would keep connections forever; 0 disables reuse.
+                None
+            })
+            .pool_max_idle_per_host(if config.keep_alive { 8 } else { 0 })
+            .build()
+            .map_err(|error| WalsyError::message(error.to_string()))?;
+
+        Ok(Self {
+            base_url,
+            headers: Arc::new(Mutex::new(headers)),
+            client,
+            retry_attempts,
+            retry_backoff,
+            response_encoding: config.response_encoding,
+            read_your_writes: AtomicBool::new(config.read_your_writes),
+            has_credentials,
+            sync_token: Arc::new(Mutex::new(String::new())),
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn headers(&self) -> Headers {
+        self.headers.lock().unwrap().clone()
+    }
+
+    pub fn set_header(&self, key: impl Into<String>, value: impl Into<String>) {
+        let key = key.into();
+        let value = value.into();
+        let mut headers = self.headers.lock().unwrap();
+        if let Some(existing) = headers
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case(&key))
+        {
+            existing.1 = value;
+        } else {
+            headers.push((key, value));
+        }
+    }
+}
+
+fn authorization_token(headers: &Headers) -> Option<String> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .and_then(|(_, value)| value.split(' ').nth(1))
+        .map(ToOwned::to_owned)
+}
+
+fn is_valid_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let Some(first) = rest.chars().next() else {
+        return false;
+    };
+    if first.is_whitespace() || "#$./?".contains(first) {
+        return false;
+    }
+    !url.chars().any(char::is_whitespace)
+}
+
+fn encode_path_segment(segment: &str) -> Result<String, WalsyError> {
+    if segment == "." || segment == ".." {
+        return Err(WalsyError::message(format!(
+            "\"{segment}\" can not be used in the request path."
+        )));
+    }
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            );
+        if keep {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Ok(encoded)
+}
+
+fn merge_headers(base: &Headers, extra: &[(String, String)]) -> Headers {
+    let mut merged = base.clone();
+    for (key, value) in extra {
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        {
+            existing.1 = value.clone();
+        } else {
+            merged.push((key.clone(), value.clone()));
+        }
+    }
+    merged
+}
+
+fn base64_decode(value: &str) -> String {
+    // The source client returns the raw string when the payload is not valid base64.
+    match base64::engine::general_purpose::STANDARD.decode(value) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => value.to_owned(),
+    }
+}
+
+fn decode_values(value: Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| match item {
+                    Value::String(text) => Value::String(base64_decode(&text)),
+                    Value::Array(inner) => {
+                        Value::Array(inner.into_iter().map(decode_nested).collect())
+                    }
+                    other => other,
+                })
+                .collect(),
+        ),
+        Value::String(text) if text == "OK" => Value::String(text),
+        Value::String(text) => Value::String(base64_decode(&text)),
+        other => other,
+    }
+}
+
+/// Decodes an element of a nested array; the source decodes those recursively, so an object
+/// becomes null.
+fn decode_nested(value: Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.into_iter().map(decode_nested).collect()),
+        Value::Object(_) => Value::Null,
+        Value::String(text) if text == "OK" => Value::String(text),
+        Value::String(text) => Value::String(base64_decode(&text)),
+        other => other,
+    }
+}
+
+fn decode_response_result(result: Value) -> Value {
+    match result {
+        Value::Object(_) => Value::Null,
+        other => decode_values(other),
+    }
+}
+
+fn merge_telemetry_header(headers: &mut Headers, key: &str, value: &str) {
+    if value.is_empty() {
+        return;
+    }
+    if let Some(existing) = headers
+        .iter_mut()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+    {
+        let mut seen: HashSet<String> =
+            existing.1.split(',').map(|v| v.trim().to_owned()).collect();
+        if seen.insert(value.trim().to_owned()) {
+            existing.1 = format!("{},{}", existing.1, value);
+        }
+        return;
+    }
+    headers.push((key.to_owned(), value.to_owned()));
+}
+
+async fn read_event_stream(
+    response: reqwest::Response,
+    on_message: MessageHandler,
+    cancelled: Option<Arc<AtomicBool>>,
+) {
+    let mut stream = response.bytes_stream();
+    let mut buffer = String::new();
+    while let Some(chunk) = stream.next().await {
+        if cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            break;
+        }
+        let Ok(bytes) = chunk else {
+            break;
+        };
+        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(index) = buffer.find('\n') {
+            let line = buffer[..index].trim_end_matches('\r').to_owned();
+            buffer.drain(..=index);
+            if let Some(data) = line.strip_prefix("data:") {
+                on_message(data.trim_start().to_owned());
+            }
+        }
+        if buffer.len() > MAX_BUFFER_SIZE {
+            eprintln!("Stream reading error: Buffer size exceeded (1MB)");
+            break;
+        }
+    }
+}
+
+#[async_trait]
+impl Requester for HttpClient {
+    async fn request(&self, req: Request) -> Result<Response, WalsyError> {
+        let mut base_headers = self.headers.lock().unwrap().clone();
+
+        if self.read_your_writes.load(Ordering::Relaxed) {
+            let token = self.sync_token.lock().unwrap().clone();
+            if let Some((_, value)) = base_headers
+                .iter_mut()
+                .find(|(name, _)| name.eq_ignore_ascii_case(SYNC_TOKEN_HEADER))
+            {
+                *value = token;
+            } else {
+                base_headers.push((SYNC_TOKEN_HEADER.into(), token));
+            }
+        }
+
+        let mut request_headers =
+            merge_headers(&base_headers, req.headers.as_deref().unwrap_or(&[]));
+        let is_event_stream = request_headers
+            .iter()
+            .any(|(key, value)| key.eq_ignore_ascii_case("accept") && value == "text/event-stream");
+
+        let mut url = self.base_url.clone();
+        for segment in req.path.as_deref().unwrap_or(&[]) {
+            url.push('/');
+            url.push_str(&encode_path_segment(segment)?);
+        }
+
+        if !self.has_credentials {
+            eprintln!(
+                "[Walsy] Client was initialized without url or token. Failed to execute command."
+            );
+        }
+
+        let body_text = req.body.to_string();
+        let mut last_error = None;
+
+        for attempt in 0..=self.retry_attempts {
+            if attempt > 0
+                && request_headers
+                    .iter()
+                    .any(|(key, _)| key.eq_ignore_ascii_case(TELEMETRY_SDK_HEADER))
+            {
+                request_headers
+                    .retain(|(key, _)| !key.eq_ignore_ascii_case(TELEMETRY_RETRY_HEADER));
+                request_headers.push((TELEMETRY_RETRY_HEADER.into(), attempt.to_string()));
+            }
+
+            let mut builder = self
+                .client
+                .post(&url)
+                .header("content-type", "application/json")
+                .body(body_text.clone());
+            for (key, value) in &request_headers {
+                if !key.eq_ignore_ascii_case("content-type") {
+                    builder = builder.header(key, value);
+                }
+            }
+
+            match builder.send().await {
+                Ok(response) => {
+                    return self.handle_response(response, &req, is_event_stream).await;
+                }
+                Err(error) => {
+                    if req
+                        .cancelled
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                    {
+                        // The source client turns an aborted request into a null result.
+                        return Ok(Response {
+                            result: Some(Value::Null),
+                            error: None,
+                        });
+                    }
+                    last_error = Some(error);
+                    if attempt < self.retry_attempts {
+                        let delay = (self.retry_backoff)(attempt);
+                        if delay > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(WalsyError::message(
+            last_error
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "Exhausted all retries".to_owned()),
+        ))
+    }
+
+    fn sync_token(&self) -> Option<String> {
+        Some(self.sync_token.lock().unwrap().clone())
+    }
+
+    fn set_sync_token(&self, token: Option<String>) {
+        *self.sync_token.lock().unwrap() = token.unwrap_or_default();
+    }
+
+    fn set_read_your_writes(&self, enabled: bool) {
+        self.read_your_writes.store(enabled, Ordering::Relaxed);
+    }
+
+    fn merge_telemetry(&self, telemetry: Telemetry) {
+        let mut headers = self.headers.lock().unwrap();
+        if let Some(value) = telemetry.runtime.as_deref() {
+            merge_telemetry_header(&mut headers, TELEMETRY_RUNTIME_HEADER, value);
+        }
+        if let Some(value) = telemetry.platform.as_deref() {
+            merge_telemetry_header(&mut headers, TELEMETRY_PLATFORM_HEADER, value);
+        }
+        if let Some(value) = telemetry.sdk.as_deref() {
+            merge_telemetry_header(&mut headers, TELEMETRY_SDK_HEADER, value);
+        }
+    }
+}
+
+impl HttpClient {
+    async fn handle_response(
+        &self,
+        response: reqwest::Response,
+        req: &Request,
+        is_event_stream: bool,
+    ) -> Result<Response, WalsyError> {
+        if !response.status().is_success() {
+            let raw = response
+                .text()
+                .await
+                .map_err(|error| WalsyError::message(error.to_string()))?;
+            let parsed: Value = serde_json::from_str(&raw).map_err(|_| json_parse_error(&raw))?;
+            let server_error = parsed
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("undefined");
+            return Err(WalsyError::message(format!(
+                "{server_error}, command was: {}",
+                req.body
+            )));
+        }
+
+        if self.read_your_writes.load(Ordering::Relaxed) {
+            let token = response
+                .headers()
+                .get(SYNC_TOKEN_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            *self.sync_token.lock().unwrap() = token;
+        }
+
+        // The source client only takes the SSE path when a message handler is attached;
+        // without one it parses the body like any other response.
+        if is_event_stream {
+            if let Some(on_message) = req.on_message.clone() {
+                let cancelled = req.cancelled.clone();
+                tokio::spawn(read_event_stream(response, on_message, cancelled));
+                return Ok(Response {
+                    result: Some(Value::Number(1.into())),
+                    error: None,
+                });
+            }
+        }
+
+        let raw = response
+            .text()
+            .await
+            .map_err(|error| WalsyError::message(error.to_string()))?;
+        let body: Value = serde_json::from_str(&raw).map_err(|_| json_parse_error(&raw))?;
+
+        if self.response_encoding == ResponseEncoding::Base64 {
+            if let Value::Array(items) = body {
+                let mapped = items
+                    .into_iter()
+                    .map(|item| {
+                        let mut object = Map::new();
+                        object.insert(
+                            "result".into(),
+                            item.get("result")
+                                .cloned()
+                                .map(decode_response_result)
+                                .unwrap_or(Value::Null),
+                        );
+                        if let Some(error) = item.get("error") {
+                            object.insert("error".into(), error.clone());
+                        }
+                        Value::Object(object)
+                    })
+                    .collect::<Vec<_>>();
+                return Ok(Response {
+                    result: Some(Value::Array(mapped)),
+                    error: None,
+                });
+            }
+
+            let result = body.get("result").cloned().map(decode_response_result);
+            let error = body
+                .get("error")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            return Ok(Response { result, error });
+        }
+
+        if let Value::Array(items) = body {
+            return Ok(Response {
+                result: Some(Value::Array(items)),
+                error: None,
+            });
+        }
+
+        Ok(Response {
+            result: body.get("result").cloned(),
+            error: body
+                .get("error")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rejects_bad_urls() {
+        assert!(!is_valid_url("ftp://example.com"));
+        assert!(!is_valid_url("https:///path"));
+        assert!(is_valid_url("https://example.com"));
+    }
+
+    #[test]
+    fn invalid_base64_falls_back_to_raw_text() {
+        assert_eq!(base64_decode("not-base64!"), "not-base64!");
+        assert_eq!(base64_decode("aGk="), "hi");
+    }
+
+    #[test]
+    fn nested_array_objects_become_null() {
+        assert_eq!(
+            decode_response_result(json!([["aGk=", {"a": 1}], {"b": 2}])),
+            json!([["hi", null], {"b": 2}])
+        );
+    }
+
+    #[test]
+    fn encodes_path_segments() {
+        assert_eq!(encode_path_segment("a/b?c").unwrap(), "a%2Fb%3Fc");
+        assert!(encode_path_segment("..").is_err());
+    }
+}
