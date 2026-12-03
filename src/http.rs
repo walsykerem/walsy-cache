@@ -535,15 +535,9 @@ impl Requester for HttpClient {
                 request_headers.push((TELEMETRY_RETRY_HEADER.into(), attempt.to_string()));
             }
 
-            let mut builder = self
-                .client
-                .post(&url)
-                .header("content-type", "application/json")
-                .body(body_text.clone());
+            let mut builder = self.client.post(&url).body(body_text.clone());
             for (key, value) in &request_headers {
-                if !key.eq_ignore_ascii_case("content-type") {
-                    builder = builder.header(key, value);
-                }
+                builder = builder.header(key, value);
             }
 
             match builder.send().await {
@@ -732,6 +726,13 @@ mod tests {
             decode_response_result(json!([["aGk=", {"a": 1}], {"b": 2}])),
             json!([["hi", null], {"b": 2}])
         );
+    }
+
+    #[test]
+    fn request_headers_override_default_content_type() {
+        let base: Headers = vec![("Content-Type".into(), "application/json".into())];
+        let merged = merge_headers(&base, &[("content-type".into(), "text/plain".into())]);
+        assert_eq!(merged, vec![("Content-Type".into(), "text/plain".into())]);
     }
 
     #[test]

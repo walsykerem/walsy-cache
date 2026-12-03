@@ -16,7 +16,7 @@ let client = HttpClient::new(HttpClientConfig {
 let mut client = Walsy::new(Arc::new(client), WalsyOptions::default());
 
 client.set("key", "value", Default::default()).await?;
-let value: Option<String> = client.get("key").await?;
+let value = client.get("key").await?;
 # Ok(())
 # }
 ```
@@ -30,8 +30,10 @@ let value: Option<String> = client.get("key").await?;
   `enable_auto_pipelining: false` to send each command on its own.
 - `Subscriber` for SSE streaming (`subscribe`/`psubscribe`).
 - Search and vector index builders.
+- The `TYPE` command is exposed as `type_` since `type` is a reserved word.
 - Automatic retries with exponential backoff, `ReadYourWrites` sync tokens,
   base64 response decoding and opt-in telemetry headers.
+- The `TYPE` command is exposed as `type_` because `type` is a reserved word.
 
 ## Custom transport
 

@@ -155,29 +155,34 @@ pub struct GetExOptions {
     pub persist: bool,
 }
 
+fn getex_args(key: impl Into<Value>, opts: GetExOptions) -> Vec<Value> {
+    let mut args = vec![json!("GETEX"), key.into()];
+    if let Some(ex) = opts.ex {
+        args.push(json!("EX"));
+        args.push(json!(ex));
+    } else if let Some(px) = opts.px {
+        args.push(json!("PX"));
+        args.push(json!(px));
+    } else if let Some(exat) = opts.exat {
+        args.push(json!("EXAT"));
+        args.push(json!(exat));
+    } else if let Some(pxat) = opts.pxat {
+        args.push(json!("PXAT"));
+        args.push(json!(pxat));
+    } else if opts.persist {
+        args.push(json!("PERSIST"));
+    }
+    args
+}
+
 impl Walsy {
     pub async fn getex(
         &self,
         key: impl Into<String>,
         opts: GetExOptions,
     ) -> Result<Value, WalsyError> {
-        let mut args = vec![json!("GETEX"), json!(key.into())];
-        if let Some(ex) = opts.ex {
-            args.push(json!("EX"));
-            args.push(json!(ex));
-        } else if let Some(px) = opts.px {
-            args.push(json!("PX"));
-            args.push(json!(px));
-        } else if let Some(exat) = opts.exat {
-            args.push(json!("EXAT"));
-            args.push(json!(exat));
-        } else if let Some(pxat) = opts.pxat {
-            args.push(json!("PXAT"));
-            args.push(json!(pxat));
-        } else if opts.persist {
-            args.push(json!("PERSIST"));
-        }
-        self.run_value(self.build(args)).await
+        self.run_value(self.build(getex_args(key.into(), opts)))
+            .await
     }
 }
 
@@ -256,23 +261,70 @@ impl Pipeline {
     }
 
     pub fn getex(&mut self, key: impl Into<String>, opts: GetExOptions) -> &mut Self {
-        let mut args = vec![json!("GETEX"), json!(key.into())];
-        if let Some(ex) = opts.ex {
-            args.push(json!("EX"));
-            args.push(json!(ex));
-        } else if let Some(px) = opts.px {
-            args.push(json!("PX"));
-            args.push(json!(px));
-        } else if let Some(exat) = opts.exat {
-            args.push(json!("EXAT"));
-            args.push(json!(exat));
-        } else if let Some(pxat) = opts.pxat {
-            args.push(json!("PXAT"));
-            args.push(json!(pxat));
-        } else if opts.persist {
-            args.push(json!("PERSIST"));
-        }
         let options = self.command_options();
-        self.push(Cmd::new(args, options))
+        self.push(Cmd::new(getex_args(key.into(), opts), options))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn encoded(opts: GetExOptions) -> Vec<Value> {
+        getex_args(json!("k"), opts)
+    }
+
+    #[test]
+    fn getex_options_encode_like_the_source() {
+        assert_eq!(
+            encoded(GetExOptions::default()),
+            vec![json!("GETEX"), json!("k")]
+        );
+        assert_eq!(
+            encoded(GetExOptions {
+                ex: Some(1),
+                ..Default::default()
+            }),
+            vec![json!("GETEX"), json!("k"), json!("EX"), json!(1)]
+        );
+        assert_eq!(
+            encoded(GetExOptions {
+                px: Some(1000),
+                ..Default::default()
+            }),
+            vec![json!("GETEX"), json!("k"), json!("PX"), json!(1000)]
+        );
+        assert_eq!(
+            encoded(GetExOptions {
+                exat: Some(1700000000),
+                ..Default::default()
+            }),
+            vec![
+                json!("GETEX"),
+                json!("k"),
+                json!("EXAT"),
+                json!(1700000000_u64)
+            ]
+        );
+        assert_eq!(
+            encoded(GetExOptions {
+                pxat: Some(1700000000000),
+                ..Default::default()
+            }),
+            vec![
+                json!("GETEX"),
+                json!("k"),
+                json!("PXAT"),
+                json!(1700000000000_u64)
+            ]
+        );
+        assert_eq!(
+            encoded(GetExOptions {
+                persist: true,
+                ..Default::default()
+            }),
+            vec![json!("GETEX"), json!("k"), json!("PERSIST")]
+        );
     }
 }

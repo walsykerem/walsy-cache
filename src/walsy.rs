@@ -213,9 +213,12 @@ pub(crate) const READ_COMMANDS: &[&str] = &[
     "getbit",
     "hexists",
     "hget",
+    "hgetall",
+    "hkeys",
     "hlen",
     "hmget",
     "hrandfield",
+    "hscan",
     "hstrlen",
     "httl",
     "hvals",
@@ -225,20 +228,25 @@ pub(crate) const READ_COMMANDS: &[&str] = &[
     "lindex",
     "llen",
     "lpos",
+    "lrange",
     "scard",
     "sdiff",
     "sinter",
     "sintercard",
     "sismember",
+    "smembers",
     "smismember",
     "srandmember",
+    "sscan",
     "sunion",
     "zcard",
     "zcount",
     "zlexcount",
     "zmscore",
+    "zrange",
     "zrank",
     "zrevrank",
+    "zscan",
     "zscore",
     "zunion",
     "exists",
@@ -251,15 +259,20 @@ pub(crate) const READ_COMMANDS: &[&str] = &[
     "xinfo",
     "xlen",
     "xpending",
+    "xrange",
     "xread",
+    "xrevrange",
     "geodist",
     "geohash",
     "geopos",
     "geosearch",
     "script.exists",
+    "dbsize",
     "echo",
     "ping",
     "time",
+    "scan",
+    "keys",
     "json.arrindex",
     "json.arrlen",
     "json.objkeys",
@@ -279,13 +292,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn read_and_excluded_sets_never_overlap() {
-        for name in EXCLUDED_COMMANDS {
+    fn read_set_matches_source_size() {
+        // The source set has 90 entries. The target adds `json.get` and
+        // `json.mget`, which the source only classifies elsewhere.
+        assert_eq!(READ_COMMANDS.len(), 92);
+    }
+
+    #[test]
+    fn excluded_commands_from_the_source_stay_excluded() {
+        // The source lists these in both sets; `run_value` checks
+        // EXCLUDED_COMMANDS first, so the overlap never reaches the read lane.
+        for name in [
+            "dbsize",
+            "hgetall",
+            "hkeys",
+            "hscan",
+            "keys",
+            "lrange",
+            "scan",
+            "smembers",
+            "sscan",
+            "xrange",
+            "xrevrange",
+            "zrange",
+            "zscan",
+        ] {
+            assert!(EXCLUDED_COMMANDS.contains(&name), "{name} is not excluded");
             assert!(
-                !READ_COMMANDS.contains(name),
-                "{name} is both excluded and read"
+                READ_COMMANDS.contains(&name),
+                "{name} is missing from read set"
             );
         }
+    }
+
+    #[test]
+    fn namespaced_reads_resolve_to_the_read_lane() {
+        let json_arrlen = Cmd::new(
+            vec![
+                Value::String("JSON.ARRLEN".into()),
+                Value::String("k".into()),
+            ],
+            ExecOptions::default(),
+        );
+        assert!(READ_COMMANDS.contains(&json_arrlen.read_key().as_str()));
+
+        let function_list = Cmd::new(
+            vec![
+                Value::String("FUNCTION".into()),
+                Value::String("LIST".into()),
+            ],
+            ExecOptions::default(),
+        );
+        assert!(READ_COMMANDS.contains(&function_list.read_key().as_str()));
     }
 
     use crate::http::{Request, Response};
