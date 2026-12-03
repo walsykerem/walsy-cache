@@ -83,6 +83,61 @@ async fn concurrent(client: Arc<Walsy>) -> Result<Value, Box<dyn std::error::Err
     Ok(json!({ "conc_ops_per_s": total as f64 / elapsed }))
 }
 
+async fn raw_call(
+    http: &reqwest::Client,
+    body: Value,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let reply: Value = http.post(ADDR).json(&body).send().await?.json().await?;
+    Ok(reply["result"].clone())
+}
+
+/// Same wire calls with no client layer, to show what the wrapper itself costs.
+async fn raw_sequential(http: &reqwest::Client) -> Result<Value, Box<dyn std::error::Error>> {
+    for index in 0..SEQ {
+        raw_call(http, json!(["SET", format!("k{index}"), index])).await?;
+    }
+    let mut durations = Vec::with_capacity(SEQ);
+    let start = Instant::now();
+    for index in 0..SEQ {
+        let tick = Instant::now();
+        assert_eq!(
+            raw_call(http, json!(["GET", format!("k{index}")])).await?,
+            json!(index)
+        );
+        durations.push(tick.elapsed().as_secs_f64() * 1000.0);
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    durations.sort_by(|left, right| left.partial_cmp(right).unwrap());
+    let mean = durations.iter().sum::<f64>() / durations.len() as f64;
+    Ok(json!({
+        "raw_seq_ops_per_s": SEQ as f64 / elapsed,
+        "raw_seq_mean_ms": mean,
+        "raw_seq_p50_ms": percentile(&durations, 0.5),
+        "raw_seq_p99_ms": percentile(&durations, 0.99),
+    }))
+}
+
+async fn raw_concurrent(http: reqwest::Client) -> Result<Value, Box<dyn std::error::Error>> {
+    let total = WORKERS * PER_WORKER;
+    let start = Instant::now();
+    let mut tasks = Vec::with_capacity(WORKERS);
+    for _ in 0..WORKERS {
+        let http = http.clone();
+        tasks.push(tokio::spawn(async move {
+            for index in 0..PER_WORKER {
+                raw_call(&http, json!(["GET", format!("k{index}")]))
+                    .await
+                    .unwrap();
+            }
+        }));
+    }
+    for task in tasks {
+        task.await?;
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    Ok(json!({ "raw_conc_ops_per_s": total as f64 / elapsed }))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let http = Arc::new(HttpClient::new(HttpClientConfig {
@@ -116,6 +171,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Value::Object(conc) = concurrent(pipelined).await? {
         map.insert("pipelined_ops_per_s".into(), conc["conc_ops_per_s"].clone());
+    }
+    // Same transport, no client layer: the delta is the library itself.
+    let raw = reqwest::Client::builder()
+        .pool_max_idle_per_host(64)
+        .build()?;
+    if let Value::Object(seq) = raw_sequential(&raw).await? {
+        map.extend(seq);
+    }
+    if let Value::Object(conc) = raw_concurrent(raw).await? {
+        map.extend(conc);
     }
     std::fs::create_dir_all("bench/results")?;
     std::fs::write("bench/results/rust.json", result.to_string())?;
