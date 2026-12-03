@@ -265,6 +265,13 @@ fn dispatch(store: &Store, args: &[Value], max_entries: usize) -> Result<Value, 
         .ok_or("ERR missing command")?
         .to_uppercase();
     let mut data = store.lock().unwrap_or_else(|poison| poison.into_inner());
+    // A pop removes an element whether or not that element is JSON null, so
+    // whether a pop changed the list is decided from the list before the command.
+    let list_was_nonempty = matches!(name.as_str(), "LPOP" | "RPOP")
+        && data
+            .get(&key(args, 1))
+            .and_then(|entry| entry.value.as_array())
+            .map_or(false, |list| !list.is_empty());
     let result = run_command(&mut data, &name, args);
     let keys = mutation_keys(&name, args);
     // A failed or no-op command must not drop a validator the REST face recorded;
@@ -1323,6 +1330,29 @@ fn evict(state: &mut State, max_entries: usize) {
         return;
     }
     let excess = state.map.len() - max_entries;
+    if excess == 1 {
+        // The common case at capacity: one pass, no per-key allocation.
+        let victim = state
+            .recency
+            .iter()
+            .filter(|(name, _)| state.map.contains_key(name.as_str()))
+            .min_by_key(|(_, tick)| **tick)
+            .map(|(name, _)| name.clone())
+            .or_else(|| {
+                state
+                    .map
+                    .keys()
+                    .find(|name| !state.recency.contains_key(name.as_str()))
+                    .cloned()
+            });
+        if let Some(victim) = victim {
+            state.map.remove(&victim);
+            state.meta.remove(&victim);
+            state.recency.remove(&victim);
+            state.metrics.evictions += 1;
+        }
+        return;
+    }
     let mut victims: Vec<(u64, String)> = state
         .recency
         .iter()
