@@ -20,6 +20,10 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net", "io-
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
 
+[[example]]
+name = "cache_server"
+test = true
+
 [profile.release]
 opt-level = 3
 lto = "thin"
