@@ -20,7 +20,6 @@ const DEFAULT_ADDR: &str = "127.0.0.1:8123";
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const MAX_KEY: usize = 512;
-const ONE_YEAR: u64 = 31_536_000;
 
 struct Entry {
     value: Value,
@@ -40,6 +39,9 @@ struct Metrics {
 struct Meta {
     etag: String,
     modified: u64,
+    // Content fingerprint; a mismatch means the value changed behind the meta
+    // cache (command face, nested write), so the validator must be rebuilt.
+    content: u64,
 }
 
 #[derive(Default)]
@@ -131,12 +133,19 @@ fn live(entry: &Entry) -> bool {
     }
 }
 
-fn read<'a>(store: &'a mut HashMap<String, Entry>, name: &str) -> Option<&'a mut Entry> {
-    let expired = store.get(name).is_some_and(|entry| !live(entry));
+fn read<'a>(state: &'a mut State, name: &str) -> Option<&'a mut Entry> {
+    let expired = state.map.get(name).is_some_and(|entry| !live(entry));
     if expired {
-        store.remove(name);
+        state.map.remove(name);
+        state.meta.remove(name);
+        state.recency.remove(name);
     }
-    store.get_mut(name)
+    state.map.get_mut(name)
+}
+
+fn forget(state: &mut State, name: &str) {
+    state.meta.remove(name);
+    state.recency.remove(name);
 }
 
 fn string_of(entry: &Entry) -> Result<String, String> {
@@ -346,10 +355,14 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
             json!(text.map_or(0, |text| text.len()))
         }
         "DEL" => {
-            let removed = args[1..]
-                .iter()
-                .filter(|item| data.remove(item.as_str().unwrap_or("")).is_some())
-                .count();
+            let mut removed = 0;
+            for item in &args[1..] {
+                let name = item.as_str().unwrap_or("");
+                if data.remove(name).is_some() {
+                    removed += 1;
+                }
+                forget(&mut data, name);
+            }
             json!(removed)
         }
         "EXISTS" => {
@@ -405,7 +418,8 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
                     None => json!(-1),
                 },
                 _ => {
-                    data.remove(&name);
+                    data.map.remove(&name);
+                    forget(&mut data, &name);
                     json!(-2)
                 }
             }
@@ -433,7 +447,9 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
         }
         "DBSIZE" => json!(data.values().filter(|entry| live(entry)).count()),
         "FLUSHALL" => {
-            data.clear();
+            data.map.clear();
+            data.meta.clear();
+            data.recency.clear();
             json!("OK")
         }
         "KEYS" => {
@@ -768,6 +784,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
         204 => "No Content",
         304 => "Not Modified",
         400 => "Bad Request",
@@ -777,6 +794,7 @@ fn reason(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         412 => "Precondition Failed",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
@@ -834,33 +852,62 @@ fn http_date(secs: u64) -> String {
     )
 }
 
+// RFC 9110 5.6.7: recipients accept IMF-fixdate, RFC 850 and asctime.
 fn parse_http_date(text: &str) -> Option<u64> {
     const MONTH: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let mut parts = text.split_whitespace();
-    let first = parts.next()?;
-    // IMF-fixdate starts with an optional weekday token such as `Thu,`.
-    let (day, month, year, clock) = if first.ends_with(',') {
-        (parts.next()?, parts.next()?, parts.next()?, parts.next()?)
-    } else {
-        let month = parts.next()?;
-        let year = parts.next()?;
-        let hour = parts.next()?;
-        (first, month, year, hour)
+    let rest = match text.trim().split_once(',') {
+        Some((_, rest)) => rest.trim(),
+        None => text.trim(),
+    };
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let (day, month, year, clock) = match tokens.as_slice() {
+        // IMF-fixdate: 06 Nov 1994 08:49:37 GMT
+        [day, month, year, clock, "GMT"] if day.parse::<u32>().is_ok() => {
+            (*day, *month, *year, *clock)
+        }
+        // asctime: Sun Nov  6 08:49:37 1994
+        [_weekday, month, day, clock, year] if MONTH.contains(month) => {
+            (*day, *month, *year, *clock)
+        }
+        // RFC 850: 06-Nov-94 08:49:37 GMT
+        [date, clock, "GMT"] => {
+            let mut parts = date.split('-');
+            (parts.next()?, parts.next()?, parts.next()?, *clock)
+        }
+        _ => return None,
     };
     let day: u32 = day.parse().ok()?;
-    let month = MONTH.iter().position(|name| name == &month)? as u32 + 1;
-    let year: i64 = year.parse().ok()?;
+    let month = MONTH
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(month))? as u32
+        + 1;
+    let mut year: i64 = year.parse().ok()?;
+    if year < 100 {
+        year += if year < 70 { 2000 } else { 1900 };
+    }
     let clock: Vec<u64> = clock
         .split(':')
         .map(|part| part.parse().ok())
         .collect::<Option<_>>()?;
-    if clock.len() != 3 {
+    if clock.len() != 3 || clock[0] > 23 || clock[1] > 59 || clock[2] > 60 {
         return None;
     }
     let days = days_from_civil(year, month, day);
     Some((days as u64) * 86_400 + clock[0] * 3_600 + clock[1] * 60 + clock[2])
+}
+
+fn percent_encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn percent_decode(text: &str) -> Option<String> {
@@ -959,26 +1006,63 @@ impl Request {
 }
 
 fn parse_request(head: &str, body: Vec<u8>) -> Option<Request> {
-    let mut lines = head.split("\r\n");
+    // The caller folds CRLF to LF so a bare-LF request parses the same way.
+    let mut lines = head.split('\n');
     let mut start = lines.next()?.split_whitespace();
     let method = start.next()?.to_owned();
-    let target = start.next()?.to_owned();
+    let mut target = start.next()?.to_owned();
     let version = start.next()?.to_owned();
-    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    if start.next().is_some() {
+        return None;
+    }
+    // RFC 9112 3.2.2: reduce absolute-form to origin-form before routing.
+    if let Some(rest) = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+    {
+        let at = rest.find(['/', '?']).unwrap_or(rest.len());
+        target = if at == rest.len() {
+            "/".to_owned()
+        } else {
+            rest[at..].to_owned()
+        };
+    }
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (if path.is_empty() { "/" } else { path }, query),
+        None => (target.as_str(), ""),
+    };
     let mut headers = Vec::new();
     for line in lines {
+        // RFC 9112 5.2: a line starting with SP/HTAB is obs-fold, which must be
+        // rejected rather than silently treated as a new field.
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return None;
+        }
         let (name, value) = line.split_once(':')?;
-        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+        let name = name.trim();
+        if name.is_empty() || name.bytes().any(|byte| byte.is_ascii_whitespace()) {
+            return None;
+        }
+        headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
     }
-    let keep_alive = match headers
+    let hosts = headers.iter().filter(|(name, _)| name == "host").count();
+    // RFC 9112 3.2: HTTP/1.1 requires exactly one Host field.
+    if hosts > 1 || (version.eq_ignore_ascii_case("HTTP/1.1") && hosts != 1) {
+        return None;
+    }
+    // RFC 9110 7.6.1: Connection is a comma-separated token list.
+    let connection: Vec<String> = headers
         .iter()
-        .find(|(name, _)| name == "connection")
-        .map(|(_, value)| value.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("close") => false,
-        Some("keep-alive") => true,
-        _ => !version.eq_ignore_ascii_case("HTTP/1.0"),
+        .filter(|(name, _)| name == "connection")
+        .flat_map(|(_, value)| value.split(','))
+        .map(|token| token.trim().to_ascii_lowercase())
+        .collect();
+    let keep_alive = if connection.iter().any(|token| token == "close") {
+        false
+    } else if connection.iter().any(|token| token == "keep-alive") {
+        true
+    } else {
+        !version.eq_ignore_ascii_case("HTTP/1.0")
     };
     Some(Request {
         method,
@@ -1037,10 +1121,14 @@ fn render(response: &Response, keep_alive: bool) -> Vec<u8> {
     {
         head.push_str(&format!("Date: {}\r\n", http_date(now_secs())));
     }
-    head.push_str(&format!(
-        "Content-Length: {}\r\n",
-        response.length.unwrap_or(response.body.len())
-    ));
+    // RFC 9110 8.6: no Content-Length on 1xx or 204; on 304 it may only repeat the
+    // selected representation's size, which this fixture never knows.
+    if response.status >= 200 && !matches!(response.status, 204 | 304) {
+        head.push_str(&format!(
+            "Content-Length: {}\r\n",
+            response.length.unwrap_or(response.body.len())
+        ));
+    }
     head.push_str(if keep_alive {
         "Connection: keep-alive\r\n"
     } else {
@@ -1131,22 +1219,30 @@ fn evict(state: &mut State, max_entries: usize) {
 }
 
 fn meta_for(state: &mut State, name: &str) -> Option<Meta> {
-    if let Some(meta) = state.meta.get(name) {
-        return Some(Meta {
-            etag: meta.etag.clone(),
-            modified: meta.modified,
-        });
-    }
     let value = state.map.get(name)?.value.clone();
+    let content = fnv(&value, 0);
+    if let Some(meta) = state.meta.get(name) {
+        if meta.content == content {
+            return Some(Meta {
+                etag: meta.etag.clone(),
+                modified: meta.modified,
+                content,
+            });
+        }
+    }
     let meta = Meta {
         etag: format!("\"{:016x}\"", fnv(&value, state.tick)),
-        modified: now_secs(),
+        // 0 means "unknown": the command face never recorded a write time, so
+        // Last-Modified and Age must be omitted rather than fabricated (RFC 9110 8.8.2.1).
+        modified: 0,
+        content,
     };
     state.meta.insert(
         name.to_owned(),
         Meta {
             etag: meta.etag.clone(),
             modified: meta.modified,
+            content,
         },
     );
     Some(meta)
@@ -1162,6 +1258,16 @@ fn etag_matches(list: &str, etag: &str) -> bool {
     let ours = naked(etag);
     list.split(',')
         .any(|part| part.trim() == "*" || naked(part) == ours)
+}
+
+// RFC 9110 13.1.1: If-Match uses the strong comparison function, so a weak tag
+// never matches and the write must fail instead of silently overwriting.
+fn etag_strong_matches(list: &str, etag: &str) -> bool {
+    let ours = etag.trim();
+    list.split(',').any(|part| {
+        let part = part.trim();
+        part == "*" || (!part.starts_with("W/") && !ours.starts_with("W/") && part == ours)
+    })
 }
 
 fn command(store: &Store, request: &Request, config: &Config) -> Response {
@@ -1198,11 +1304,29 @@ fn metrics(store: &Store) -> Value {
     })
 }
 
+// RFC 9110 13.1.4: If-Unmodified-Since guards state-changing methods. An entry
+// without a modification date is ignored rather than failed, because the
+// precondition cannot be evaluated.
+fn unmodified_ok(request: &Request, modified: u64) -> bool {
+    match request
+        .header("if-unmodified-since")
+        .and_then(parse_http_date)
+    {
+        Some(at) => modified == 0 || modified <= at,
+        None => true,
+    }
+}
+
 fn precondition_failed() -> Response {
     Response::json(412, json!({ "error": "precondition failed" }))
 }
 
 fn put(store: &Store, name: &str, request: &Request, config: &Config) -> Response {
+    if let Some(kind) = request.header("content-type") {
+        if !kind.to_ascii_lowercase().contains("application/json") {
+            return Response::json(415, json!({ "error": "unsupported media type" }));
+        }
+    }
     let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
         return Response::json(400, json!({ "error": "invalid json" }));
     };
@@ -1220,25 +1344,29 @@ fn put(store: &Store, name: &str, request: &Request, config: &Config) -> Respons
     let existing = state.map.get(name).is_some_and(live);
     if let Some(list) = request.header("if-match") {
         let current = meta_for(&mut state, name).filter(|_| existing);
-        let allowed = current.is_some_and(|meta| {
-            list.split(',')
-                .any(|part| part.trim() == "*" || etag_matches(part, &meta.etag))
-        });
-        if !allowed {
+        if !current.is_some_and(|meta| etag_strong_matches(list, &meta.etag)) {
             return precondition_failed();
         }
     }
-    if request
-        .header("if-none-match")
-        .is_some_and(|list| list.trim() == "*")
-        && existing
-    {
-        return precondition_failed();
+    if let Some(list) = request.header("if-none-match") {
+        let current = meta_for(&mut state, name).filter(|_| existing);
+        if current.is_some_and(|meta| etag_matches(list, &meta.etag)) {
+            return precondition_failed();
+        }
+    }
+    // If-Match takes precedence over the date, so the date is only consulted alone.
+    if request.header("if-match").is_none() && request.header("if-unmodified-since").is_some() {
+        if let Some(meta) = meta_for(&mut state, name).filter(|_| existing) {
+            if !unmodified_ok(request, meta.modified) {
+                return precondition_failed();
+            }
+        }
     }
     let expires = ttl_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
     state.tick += 1;
     let tick = state.tick;
     let etag = format!("\"{:016x}\"", fnv(&value, tick));
+    let content = fnv(&value, 0);
     let modified = now_secs();
     state.map.insert(name.to_owned(), Entry { value, expires });
     state.recency.insert(name.to_owned(), tick);
@@ -1248,12 +1376,17 @@ fn put(store: &Store, name: &str, request: &Request, config: &Config) -> Respons
         Meta {
             etag: etag.clone(),
             modified,
+            content,
         },
     );
     evict(&mut state, config.max_entries);
     drop(state);
     let max_age = ttl_ms.map_or(0, |ms| ms.div_ceil(1000));
-    let mut response = Response::json(200, json!({ "ok": true }));
+    let status = if existing { 200 } else { 201 };
+    let mut response = Response::json(status, json!({ "ok": true }));
+    if !existing {
+        response.header("Location", &format!("/k/{}", percent_encode(name)));
+    }
     response
         .header("ETag", &etag)
         .header("Last-Modified", &http_date(modified))
@@ -1270,6 +1403,10 @@ fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> R
         .get(name)
         .map(|entry| (entry.value.clone(), entry.expires))
     else {
+        // RFC 9110 13.2.1: If-Match on any method fails when the key is absent.
+        if request.header("if-match").is_some() {
+            return precondition_failed();
+        }
         state.metrics.misses += 1;
         let mut response = Response::json(404, json!({ "error": "not found" }));
         response
@@ -1279,11 +1416,14 @@ fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> R
     };
     let fresh = expires.map_or(true, |at| at > now);
     if !fresh {
+        // RFC 9111 5.2.1.2: max-stale is a whole number of seconds, so compare
+        // durations rather than truncated seconds.
+        let stale_for = expires.map(|at| now.duration_since(at));
         let stale_ok = expires.is_some_and(|at| at + config.stale_window > now)
             && config.stale_window > Duration::ZERO
-            && request
-                .max_stale()
-                .is_some_and(|max| max >= now.duration_since(expires.unwrap()).as_secs());
+            && request.max_stale().is_some_and(|max| {
+                stale_for.is_some_and(|elapsed| elapsed <= Duration::from_secs(max))
+            });
         if !stale_ok {
             state.map.remove(name);
             state.meta.remove(name);
@@ -1301,8 +1441,18 @@ fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> R
         state.metrics.misses += 1;
         return Response::json(404, json!({ "error": "not found" }));
     };
+    // RFC 9110 13.1.1: a false strong If-Match fails the request on any method.
+    if let Some(list) = request.header("if-match") {
+        if !etag_strong_matches(list, &meta.etag) {
+            return precondition_failed();
+        }
+    } else if request.header("if-unmodified-since").is_some()
+        && !unmodified_ok(request, meta.modified)
+    {
+        return precondition_failed();
+    }
     let max_age = if fresh {
-        expires.map_or(ONE_YEAR, |at| {
+        expires.map_or(0, |at| {
             let rem = at.saturating_duration_since(now);
             rem.as_secs() + u64::from(rem.subsec_nanos() > 0)
         })
@@ -1310,13 +1460,14 @@ fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> R
         0
     };
     let age = now_secs().saturating_sub(meta.modified);
-    // If-None-Match takes precedence; a date is only consulted without it.
+    // If-None-Match takes precedence; a date is only consulted without it, and
+    // only when the fixture actually knows when the entry was written.
     let conditional = match request.header("if-none-match") {
         Some(list) => etag_matches(list, &meta.etag),
         None => request
             .header("if-modified-since")
             .and_then(parse_http_date)
-            .is_some_and(|at| meta.modified <= at),
+            .is_some_and(|at| meta.modified != 0 && meta.modified <= at),
     };
     if fresh && conditional {
         state.metrics.not_modified += 1;
@@ -1324,10 +1475,13 @@ fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> R
         let mut response = Response::new(304);
         response
             .header("ETag", &meta.etag)
-            .header("Last-Modified", &http_date(meta.modified))
             .header("Cache-Control", &format!("max-age={max_age}"))
-            .header("Age", &age.to_string())
             .header("X-Cache", "HIT");
+        if meta.modified != 0 {
+            response
+                .header("Last-Modified", &http_date(meta.modified))
+                .header("Age", &age.to_string());
+        }
         return response;
     }
     if fresh {
@@ -1338,10 +1492,13 @@ fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> R
     let mut response = Response::new(200);
     response
         .header("ETag", &meta.etag)
-        .header("Last-Modified", &http_date(meta.modified))
         .header("Cache-Control", &format!("max-age={max_age}"))
-        .header("Age", &age.to_string())
         .header("X-Cache", if fresh { "HIT" } else { "STALE" });
+    if meta.modified != 0 {
+        response
+            .header("Last-Modified", &http_date(meta.modified))
+            .header("Age", &age.to_string());
+    }
     if !fresh {
         response.header("Warning", "110 - \"Response is Stale\"");
     }
@@ -1356,8 +1513,31 @@ fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> R
     response
 }
 
-fn delete(store: &Store, name: &str) -> Response {
+fn delete(store: &Store, name: &str, request: &Request) -> Response {
     let mut state = store.lock().unwrap();
+    // RFC 9110 13.2: preconditions apply to DELETE as well, so a stale client
+    // cannot silently remove a newer write.
+    let existing = state.map.get(name).is_some_and(live);
+    if let Some(list) = request.header("if-match") {
+        let current = meta_for(&mut state, name).filter(|_| existing);
+        if !current.is_some_and(|meta| etag_strong_matches(list, &meta.etag)) {
+            return precondition_failed();
+        }
+    } else if request.header("if-unmodified-since").is_some() {
+        if let Some(meta) = meta_for(&mut state, name).filter(|_| existing) {
+            if !unmodified_ok(request, meta.modified) {
+                return precondition_failed();
+            }
+        }
+    }
+    // If-None-Match is false when the tag does not match, so any match means
+    // the client is working from the current representation (RFC 9110 13.1.2).
+    if let Some(list) = request.header("if-none-match") {
+        let current = meta_for(&mut state, name).filter(|_| existing);
+        if current.is_some_and(|meta| etag_matches(list, &meta.etag)) {
+            return precondition_failed();
+        }
+    }
     let removed = state.map.remove(name).is_some();
     state.meta.remove(name);
     state.recency.remove(name);
@@ -1411,8 +1591,13 @@ fn events(request: &Request) -> Response {
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(1)
         .min(1_000);
+    // EventSource reconnects with Last-Event-ID; resume after it instead of replaying.
+    let start = request
+        .header("last-event-id")
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .map_or(0, |last| last.saturating_add(1));
     let mut body = String::new();
-    for index in 0..count {
+    for index in start..count {
         body.push_str(&format!("id: {index}\ndata: {{\"n\":{index}}}\n\n"));
     }
     let mut response = Response::new(200);
@@ -1433,14 +1618,7 @@ fn error_route(code: u16) -> Response {
     response
 }
 
-fn handle(
-    store: &Store,
-    config: &Config,
-    limiter: &Limiter,
-    peer: Option<SocketAddr>,
-    request: &Request,
-) -> Response {
-    let path = request.path.as_str();
+fn unauthorized(config: &Config, request: &Request) -> bool {
     let bearer = |wanted: &str| {
         request.header("authorization").is_some_and(|value| {
             value
@@ -1448,25 +1626,16 @@ fn handle(
                 .is_some_and(|given| token_eq(given, wanted))
         })
     };
-    // The admin route accepts the admin token even when a general token guards the rest.
-    let admin_ok = path == "/admin/metrics"
-        && config
-            .admin_token
-            .as_ref()
-            .is_some_and(|admin| bearer(admin));
-    if let Some(token) = &config.token {
-        if !admin_ok && !bearer(token) {
-            let mut response = Response::json(401, json!({ "error": "unauthorized" }));
-            response.header("WWW-Authenticate", "Bearer");
-            return response;
+    if request.path == "/admin/metrics" {
+        if let Some(admin) = &config.admin_token {
+            return !bearer(admin);
         }
     }
-    if limited(limiter, peer, config.rate_limit) {
-        store.lock().unwrap().metrics.rate_limited += 1;
-        let mut response = Response::json(429, json!({ "error": "too many requests" }));
-        response.header("Retry-After", "1");
-        return response;
-    }
+    config.token.as_ref().is_some_and(|token| !bearer(token))
+}
+
+fn handle(store: &Store, config: &Config, request: &Request) -> Response {
+    let path = request.path.as_str();
     if path == "/" || path == "/pipeline" {
         return if request.method == "POST" {
             command(store, request, config)
@@ -1475,68 +1644,56 @@ fn handle(
         };
     }
     if let Some(code) = path.strip_prefix("/error/") {
-        return if request.method == "GET" {
+        return if matches!(request.method.as_str(), "GET" | "HEAD") {
             match code.parse() {
                 Ok(code) => error_route(code),
                 Err(_) => Response::json(404, json!({ "error": "not found" })),
             }
         } else {
-            method_not_allowed("GET")
+            method_not_allowed("GET, HEAD")
         };
     }
     let metrics_call = path == "/metrics" || path == "/admin/metrics";
     if metrics_call {
-        if request.method != "GET" {
-            return method_not_allowed("GET");
-        }
-        if path == "/admin/metrics" {
-            if let Some(admin) = &config.admin_token {
-                let valid = request.header("authorization").is_some_and(|value| {
-                    value
-                        .strip_prefix("Bearer ")
-                        .is_some_and(|given| token_eq(given, admin))
-                });
-                if !valid {
-                    return Response::json(401, json!({ "error": "unauthorized" }));
-                }
-            }
+        if !matches!(request.method.as_str(), "GET" | "HEAD") {
+            return method_not_allowed("GET, HEAD");
         }
         let mut response = Response::json(200, metrics(store));
         response.header("Cache-Control", "no-store");
         return response;
     }
     if path == "/keys" {
-        return if request.method == "GET" {
+        return if matches!(request.method.as_str(), "GET" | "HEAD") {
             list_keys(store, request)
         } else {
-            method_not_allowed("GET")
+            method_not_allowed("GET, HEAD")
         };
     }
     if path == "/health" {
-        return if request.method == "GET" {
+        return if matches!(request.method.as_str(), "GET" | "HEAD") {
             health(store)
         } else {
-            method_not_allowed("GET")
+            method_not_allowed("GET, HEAD")
         };
     }
     if path == "/events" {
-        return if request.method == "GET" {
+        return if matches!(request.method.as_str(), "GET" | "HEAD") {
             events(request)
         } else {
-            method_not_allowed("GET")
+            method_not_allowed("GET, HEAD")
         };
     }
     if let Some(raw) = path.strip_prefix("/k/") {
         let Some(name) = percent_decode(raw) else {
             return Response::json(400, json!({ "error": "invalid key" }));
         };
-        if name.is_empty() || name.len() > MAX_KEY {
+        if name.is_empty() || name.len() > MAX_KEY || name == "." || name == ".." {
             return Response::json(400, json!({ "error": "invalid key" }));
         }
         return match request.method.as_str() {
             "GET" | "HEAD" => read_rest(store, &name, request, config),
             "PUT" => put(store, &name, request, config),
-            "DELETE" => delete(store, &name),
+            "DELETE" => delete(store, &name, request),
             _ => method_not_allowed("GET, HEAD, PUT, DELETE"),
         };
     }
@@ -1565,7 +1722,11 @@ async fn serve(mut stream: TcpStream, store: Store, config: Arc<Config>, limiter
     loop {
         let head_end = loop {
             if let Some(index) = find(&buffer, b"\r\n\r\n") {
-                break index;
+                break (index, 4);
+            }
+            // RFC 9112 2.2: accept a bare LF as the line terminator for robustness.
+            if let Some(index) = find(&buffer, b"\n\n") {
+                break (index, 2);
             }
             if buffer.len() > MAX_HEAD {
                 let mut response =
@@ -1577,13 +1738,19 @@ async fn serve(mut stream: TcpStream, store: Store, config: Arc<Config>, limiter
                 return;
             }
         };
-        let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
+        let (head_end, terminator) = head_end;
+        let head = String::from_utf8_lossy(&buffer[..head_end]).replace("\r\n", "\n");
         let mut length = 0usize;
         let mut declared = 0usize;
         let mut invalid = false;
         let mut too_large = false;
         let mut chunked = false;
-        for line in head.split("\r\n").skip(1) {
+        for line in head.split('\n').skip(1) {
+            // RFC 9112 5.2: obs-fold is rejected instead of folded into a field.
+            if line.starts_with(' ') || line.starts_with('\t') {
+                invalid = true;
+                continue;
+            }
             let Some((name, value)) = line.split_once(':') else {
                 invalid = true;
                 continue;
@@ -1613,7 +1780,27 @@ async fn serve(mut stream: TcpStream, store: Store, config: Arc<Config>, limiter
             response.header("Cache-Control", "no-store");
             return reject(&mut stream, &response).await;
         }
-        let body_start = head_end + 4;
+        // Validate the head before the body so a rejected request never buffers
+        // up to the body cap (RFC 9110 15.5.2).
+        let Some(early) = parse_request(&head, Vec::new()) else {
+            let mut response = Response::json(400, json!({ "error": "bad request" }));
+            response.header("Cache-Control", "no-store");
+            return reject(&mut stream, &response).await;
+        };
+        // Rate limiting and auth run before the body is read, so they cannot be
+        // bypassed by an unauthenticated or throttled caller.
+        if limited(&limiter, peer, config.rate_limit) {
+            store.lock().unwrap().metrics.rate_limited += 1;
+            let mut response = Response::json(429, json!({ "error": "too many requests" }));
+            response.header("Retry-After", "1");
+            return reject(&mut stream, &response).await;
+        }
+        if unauthorized(&config, &early) {
+            let mut response = Response::json(401, json!({ "error": "unauthorized" }));
+            response.header("WWW-Authenticate", "Bearer");
+            return reject(&mut stream, &response).await;
+        }
+        let body_start = head_end + terminator;
         while buffer.len() < body_start + length {
             if !read_into(&mut stream, &mut buffer, Duration::from_secs(30)).await {
                 return;
@@ -1626,7 +1813,13 @@ async fn serve(mut stream: TcpStream, store: Store, config: Arc<Config>, limiter
             response.header("Cache-Control", "no-store");
             return reject(&mut stream, &response).await;
         };
-        let mut response = handle(&store, &config, &limiter, peer, &request);
+        let mut response = handle(&store, &config, &request);
+        // RFC 9110 9.3.2: a HEAD response carries no content but keeps the length
+        // the same request as GET would have produced.
+        if request.method == "HEAD" {
+            response.length = Some(response.length.unwrap_or(response.body.len()));
+            response.body.clear();
+        }
         if response.status >= 400
             && !response
                 .headers
@@ -1700,6 +1893,18 @@ mod tests {
         assert_eq!(range_bounds(3, json!(0), json!(-1)), (0, 3));
         assert_eq!(range_bounds(0, json!(0), json!(-1)), (0, 0));
         assert_eq!(range_bounds(3, json!(-2), json!(9)), (1, 3));
+    }
+
+    #[test]
+    fn parse_http_date_accepts_all_three_formats() {
+        let fixed = parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+        assert_eq!(
+            parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"),
+            Some(fixed)
+        );
+        assert_eq!(parse_http_date("Sun Nov  6 08:49:37 1994"), Some(fixed));
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(parse_http_date("not a date"), None);
     }
 
     #[test]

@@ -28,7 +28,7 @@ async fn put_returns_ok_and_validators() {
     let raw = fixture
         .put("/k/alpha", &value_body(json!({"n": 1}), Some(1500)))
         .await;
-    assert_eq!(status(&raw), 200, "raw={raw}");
+    assert_eq!(status(&raw), 201, "raw={raw}");
     assert_eq!(json_body(&raw), json!({"ok": true}));
     assert_eq!(header(&raw, "X-Cache"), Some("MISS"));
     assert!(
@@ -52,7 +52,7 @@ async fn put_without_ttl_reports_zero_max_age() {
     let raw = fixture
         .put("/k/no-ttl", &value_body(json!("plain"), None))
         .await;
-    assert_eq!(status(&raw), 200, "raw={raw}");
+    assert_eq!(status(&raw), 201, "raw={raw}");
     assert_eq!(header(&raw, "Cache-Control"), Some("max-age=0"));
     assert_eq!(header(&raw, "X-Cache"), Some("MISS"));
 }
@@ -697,4 +697,255 @@ async fn command_writes_respect_the_entry_cap() {
         json_body(&health)["entries"].as_u64().unwrap_or(9) <= 2,
         "the command plane must honour the cap, raw={health}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Creation semantics and precondition details
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn creating_a_key_answers_201_with_location() {
+    // RFC 9110 9.3.4: a PUT that creates the target answers 201 and points at it.
+    let fixture = Fixture::plain().await;
+    let created = fixture.put("/k/a%20b", &value_body(json!(1), None)).await;
+    assert_eq!(status(&created), 201, "raw={created}");
+    assert_eq!(header(&created, "Location"), Some("/k/a%20b"));
+    let replaced = fixture.put("/k/a%20b", &value_body(json!(2), None)).await;
+    assert_eq!(status(&replaced), 200, "raw={replaced}");
+    assert_eq!(header(&replaced, "Location"), None);
+}
+
+#[tokio::test]
+async fn if_match_uses_the_strong_comparison() {
+    // RFC 9110 13.1.1: a weak tag never satisfies If-Match, so the write must fail.
+    let fixture = Fixture::plain().await;
+    let put = fixture
+        .put("/k/strong", &value_body(json!("one"), None))
+        .await;
+    let etag = header(&put, "ETag").unwrap().to_owned();
+    let weak = fixture
+        .send(&request(
+            "PUT",
+            "/k/strong",
+            &[("If-Match", &format!("W/{etag}"))],
+            &value_body(json!("two"), None),
+        ))
+        .await;
+    assert_eq!(status(&weak), 412, "raw={weak}");
+    assert_eq!(json_body(&fixture.get("/k/strong").await), json!("one"));
+}
+
+#[tokio::test]
+async fn if_none_match_honors_a_list_of_tags() {
+    let fixture = Fixture::plain().await;
+    let put = fixture.put("/k/tags", &value_body(json!(1), None)).await;
+    let etag = header(&put, "ETag").unwrap().to_owned();
+    let blocked = fixture
+        .send(&request(
+            "PUT",
+            "/k/tags",
+            &[("If-None-Match", &format!("\"other\", {etag}"))],
+            &value_body(json!(2), None),
+        ))
+        .await;
+    assert_eq!(status(&blocked), 412, "raw={blocked}");
+}
+
+#[tokio::test]
+async fn command_writes_do_not_fabricate_age_or_last_modified() {
+    // RFC 9110 8.8.2.1: the date is only sent when the origin knows it; the command
+    // plane records no write time, so GET after SET must omit both fields.
+    let fixture = Fixture::plain().await;
+    let set = fixture
+        .send(&request(
+            "POST",
+            "/",
+            &[],
+            &json!(["SET", "cmd", "value"]).to_string(),
+        ))
+        .await;
+    assert_eq!(status(&set), 200, "raw={set}");
+    let get = fixture.get("/k/cmd").await;
+    assert_eq!(status(&get), 200, "raw={get}");
+    assert_eq!(header(&get, "Last-Modified"), None, "raw={get}");
+    assert_eq!(header(&get, "Age"), None, "raw={get}");
+    // A validator is still available, so caching remains possible.
+    assert!(header(&get, "ETag").is_some());
+}
+
+#[tokio::test]
+async fn no_ttl_get_reports_the_cached_zero_max_age() {
+    let fixture = Fixture::plain().await;
+    fixture.put("/k/forever", &value_body(json!(1), None)).await;
+    let raw = fixture.get("/k/forever").await;
+    assert_eq!(status(&raw), 200);
+    assert_eq!(header(&raw, "Cache-Control"), Some("max-age=0"));
+}
+
+#[tokio::test]
+async fn if_unmodified_since_guards_writes() {
+    let fixture = Fixture::plain().await;
+    let put = fixture.put("/k/ius", &value_body(json!(1), None)).await;
+    assert_eq!(status(&put), 201, "raw={put}");
+    let since = header(&put, "Last-Modified").unwrap().to_owned();
+
+    let stale = fixture
+        .send(&request(
+            "PUT",
+            "/k/ius",
+            &[("If-Unmodified-Since", "Thu, 01 Jan 1970 00:00:00 GMT")],
+            &value_body(json!(2), None),
+        ))
+        .await;
+    assert_eq!(status(&stale), 412, "raw={stale}");
+    assert_eq!(json_body(&fixture.get("/k/ius").await), json!(1));
+
+    let fresh = fixture
+        .send(&request(
+            "PUT",
+            "/k/ius",
+            &[("If-Unmodified-Since", &since)],
+            &value_body(json!(3), None),
+        ))
+        .await;
+    assert_eq!(status(&fresh), 200, "raw={fresh}");
+    assert_eq!(json_body(&fixture.get("/k/ius").await), json!(3));
+
+    // RFC 9110 13.1.4: a missing representation has no date to compare, so the
+    // precondition is ignored rather than failed.
+    let missing = fixture
+        .send(&request(
+            "PUT",
+            "/k/ius-absent",
+            &[("If-Unmodified-Since", &since)],
+            &value_body(json!(4), None),
+        ))
+        .await;
+    assert_eq!(status(&missing), 201, "raw={missing}");
+}
+
+#[tokio::test]
+async fn delete_honors_if_match() {
+    let fixture = Fixture::plain().await;
+    let put = fixture.put("/k/del", &value_body(json!(1), None)).await;
+    let etag = header(&put, "ETag").unwrap().to_owned();
+
+    let stale = fixture
+        .send(&request(
+            "DELETE",
+            "/k/del",
+            &[("If-Match", "\"stale\"")],
+            "",
+        ))
+        .await;
+    assert_eq!(status(&stale), 412, "raw={stale}");
+    assert_eq!(status(&fixture.get("/k/del").await), 200);
+
+    let delete = fixture
+        .send(&request("DELETE", "/k/del", &[("If-Match", &etag)], ""))
+        .await;
+    assert_eq!(status(&delete), 204, "raw={delete}");
+    assert_eq!(status(&fixture.get("/k/del").await), 404);
+}
+
+#[tokio::test]
+async fn command_writes_refresh_validators() {
+    let fixture = Fixture::plain().await;
+    let put = fixture.put("/k/cmd", &value_body(json!("one"), None)).await;
+    assert_eq!(status(&put), 201, "raw={put}");
+    let etag = header(&put, "ETag").unwrap().to_owned();
+    let cached = fixture
+        .send(&request("GET", "/k/cmd", &[("If-None-Match", &etag)], ""))
+        .await;
+    assert_eq!(status(&cached), 304, "raw={cached}");
+
+    let set = fixture
+        .send(&request(
+            "POST",
+            "/",
+            &[],
+            &json!(["SET", "cmd", "two"]).to_string(),
+        ))
+        .await;
+    assert_eq!(status(&set), 200, "raw={set}");
+    let changed = fixture
+        .send(&request("GET", "/k/cmd", &[("If-None-Match", &etag)], ""))
+        .await;
+    assert_eq!(status(&changed), 200, "stale validator must not win");
+    assert_ne!(header(&changed, "ETag"), Some(etag.as_str()));
+    assert_eq!(json_body(&changed), json!("two"));
+
+    let del = fixture
+        .send(&request(
+            "POST",
+            "/",
+            &[],
+            &json!(["DEL", "cmd"]).to_string(),
+        ))
+        .await;
+    assert_eq!(status(&del), 200, "raw={del}");
+    let gone = fixture
+        .send(&request("GET", "/k/cmd", &[("If-None-Match", &etag)], ""))
+        .await;
+    assert_eq!(status(&gone), 404, "raw={gone}");
+}
+
+#[tokio::test]
+async fn read_honors_if_match() {
+    let fixture = Fixture::plain().await;
+    let put = fixture.put("/k/im", &value_body(json!(1), None)).await;
+    let etag = header(&put, "ETag").unwrap().to_owned();
+    let ok = fixture
+        .send(&request("GET", "/k/im", &[("If-Match", &etag)], ""))
+        .await;
+    assert_eq!(status(&ok), 200, "raw={ok}");
+    let stale = fixture
+        .send(&request("GET", "/k/im", &[("If-Match", "\"nope\"")], ""))
+        .await;
+    assert_eq!(status(&stale), 412, "raw={stale}");
+    let absent = fixture
+        .send(&request("GET", "/k/im-absent", &[("If-Match", &etag)], ""))
+        .await;
+    assert_eq!(status(&absent), 412, "raw={absent}");
+}
+
+#[tokio::test]
+async fn delete_honors_if_none_match() {
+    let fixture = Fixture::plain().await;
+    let put = fixture.put("/k/dn", &value_body(json!(1), None)).await;
+    let etag = header(&put, "ETag").unwrap().to_owned();
+    let refused = fixture
+        .send(&request("DELETE", "/k/dn", &[("If-None-Match", &etag)], ""))
+        .await;
+    assert_eq!(status(&refused), 412, "raw={refused}");
+    let removed = fixture.send(&request("DELETE", "/k/dn", &[], "")).await;
+    assert_eq!(status(&removed), 204, "raw={removed}");
+}
+
+#[tokio::test]
+async fn dot_segments_are_rejected() {
+    let fixture = Fixture::plain().await;
+    assert_eq!(status(&fixture.get("/k/.").await), 400);
+    assert_eq!(status(&fixture.get("/k/..").await), 400);
+}
+
+#[tokio::test]
+async fn max_stale_compares_subsecond_age() {
+    let fixture = Fixture::start(Config {
+        stale_window: Duration::from_secs(5),
+        ..Config::tests()
+    })
+    .await;
+    let put = fixture.put("/k/ss", &value_body(json!(1), Some(1))).await;
+    assert_eq!(status(&put), 201, "raw={put}");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let stale = fixture
+        .send(&request(
+            "GET",
+            "/k/ss",
+            &[("Cache-Control", "max-stale=0")],
+            "",
+        ))
+        .await;
+    assert_eq!(status(&stale), 404, "raw={stale}");
 }

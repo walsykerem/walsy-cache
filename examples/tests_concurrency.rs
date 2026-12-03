@@ -57,7 +57,7 @@ async fn parallel_writes_then_reads_stay_isolated() {
         .collect();
     let responses = settle_all(spawn_all(addr, writes)).await;
     for (index, raw) in responses.iter().enumerate() {
-        assert_eq!(status(raw), 200, "write {index} failed: {raw}");
+        assert_eq!(status(raw), 201, "write {index} failed: {raw}");
         assert_eq!(json_body(raw), json!({ "ok": true }), "write {index} body");
     }
 
@@ -82,7 +82,7 @@ async fn concurrent_reads_of_one_key_agree_on_etag_and_body() {
     let put = fixture
         .put("/k/shared", &json!({ "value": "same" }).to_string())
         .await;
-    assert_eq!(status(&put), 200, "seed write failed: {put}");
+    assert_eq!(status(&put), 201, "seed write failed: {put}");
     let written = header(&put, "ETag").expect("write has no ETag").to_owned();
 
     let reads = (0..8)
@@ -114,7 +114,10 @@ async fn racing_writes_on_one_key_end_atomically() {
         .await;
         let mut written = Vec::new();
         for (index, raw) in responses.iter().enumerate() {
-            assert_eq!(status(raw), 200, "round {round} write {index}: {raw}");
+            assert!(
+                matches!(status(raw), 200 | 201),
+                "round {round} write {index}: {raw}"
+            );
             assert_eq!(
                 json_body(raw),
                 json!({ "ok": true }),
@@ -167,7 +170,7 @@ async fn short_ttl_writes_expire_without_server_error() {
         .collect();
     let responses = settle_all(spawn_all(addr, writes)).await;
     for (index, raw) in responses.iter().enumerate() {
-        assert_eq!(status(raw), 200, "write {index} failed: {raw}");
+        assert_eq!(status(raw), 201, "write {index} failed: {raw}");
         assert_eq!(json_body(raw), json!({ "ok": true }), "write {index} body");
     }
 
@@ -201,7 +204,7 @@ async fn fifty_parallel_writes_then_fifty_reads() {
         .collect();
     let responses = settle_all(spawn_all(addr, writes)).await;
     for (index, raw) in responses.iter().enumerate() {
-        assert_eq!(status(raw), 200, "write {index} failed: {raw}");
+        assert_eq!(status(raw), 201, "write {index} failed: {raw}");
         assert_eq!(json_body(raw), json!({ "ok": true }), "write {index} body");
     }
 
@@ -236,7 +239,7 @@ async fn mixed_reads_and_writes_never_reach_server_error() {
             "response {index} answered {code}: {raw}"
         );
         if index % 2 == 0 {
-            assert_eq!(code, 200, "write at {index} failed: {raw}");
+            assert!(matches!(code, 200 | 201), "write at {index} failed: {raw}");
             assert_eq!(
                 json_body(raw),
                 json!({ "ok": true }),
@@ -278,7 +281,7 @@ async fn command_face_and_rest_face_share_one_store() {
     let put = fixture
         .put("/k/rest-key", &json!({ "value": "from-rest" }).to_string())
         .await;
-    assert_eq!(status(&put), 200, "REST write failed: {put}");
+    assert_eq!(status(&put), 201, "REST write failed: {put}");
     assert_eq!(json_body(&put), json!({ "ok": true }));
     let batch = fixture
         .send(&request(
@@ -316,7 +319,10 @@ async fn command_face_and_rest_face_share_one_store() {
             (200..500).contains(&code),
             "mixed call {index}: {code} {raw}"
         );
-        assert_eq!(code, 200, "mixed write {index} failed: {raw}");
+        assert!(
+            matches!(code, 200 | 201),
+            "mixed write {index} failed: {raw}"
+        );
     }
 }
 
@@ -327,7 +333,7 @@ async fn concurrent_deletes_leave_one_winner_and_a_miss() {
     let put = fixture
         .put("/k/gone", &json!({ "value": "bye" }).to_string())
         .await;
-    assert_eq!(status(&put), 200, "seed write failed: {put}");
+    assert_eq!(status(&put), 201, "seed write failed: {put}");
 
     let responses = settle_all(spawn_all(
         addr,
@@ -492,7 +498,7 @@ async fn two_requests_on_one_connection_stay_isolated() {
     let (first_response, second_response) = raw.split_at(second);
     assert_eq!(
         status(first_response),
-        200,
+        201,
         "first response: {first_response}"
     );
     assert_eq!(json_body(first_response), json!({ "ok": true }));

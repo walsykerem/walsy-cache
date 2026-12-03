@@ -40,11 +40,14 @@ fn pipeline(paths: &[&str]) -> String {
 
 // Content-Length must equal the body byte count and Connection must be present.
 fn wire_ok(raw: &str) {
-    let length: usize = header(raw, "Content-Length")
-        .expect("missing Content-Length")
-        .parse()
-        .expect("bad Content-Length");
-    assert_eq!(length, body(raw).len(), "Content-Length vs body bytes");
+    // RFC 9110 8.6: 204 and 304 carry no Content-Length.
+    if !matches!(status(raw), 204 | 304) {
+        let length: usize = header(raw, "Content-Length")
+            .expect("missing Content-Length")
+            .parse()
+            .expect("bad Content-Length");
+        assert_eq!(length, body(raw).len(), "Content-Length vs body bytes");
+    }
     assert!(header(raw, "Connection").is_some(), "missing Connection");
 }
 
@@ -195,6 +198,8 @@ async fn admin_metrics_requires_admin_bearer() {
         json_body(&normal_on_admin)["error"].as_str(),
         Some("unauthorized")
     );
+    // RFC 9110 15.5.2: a 401 must carry a challenge for the guarded realm.
+    assert_eq!(header(&normal_on_admin, "WWW-Authenticate"), Some("Bearer"));
 
     let admin = fixture
         .send(&request(
@@ -404,7 +409,7 @@ async fn metrics_hit_ratio_tracks_traffic() {
     let fixture = Fixture::plain().await;
     assert_eq!(
         status(&fixture.put("/k/a", r#"{"value":"one"}"#).await),
-        200
+        201
     );
     assert_eq!(status(&fixture.get("/k/a").await), 200, "hit");
     let after_hit = json_body(&fixture.get("/metrics").await);
@@ -557,7 +562,7 @@ async fn error_routes_reject_non_get() {
     let fixture = Fixture::plain().await;
     let raw = fixture.send(&request("POST", "/error/500", &[], "")).await;
     assert_eq!(status(&raw), 405);
-    assert_eq!(header(&raw, "Allow"), Some("GET"));
+    assert_eq!(header(&raw, "Allow"), Some("GET, HEAD"));
     assert_eq!(
         json_body(&raw)["error"].as_str(),
         Some("method not allowed")
@@ -567,7 +572,7 @@ async fn error_routes_reject_non_get() {
 #[tokio::test]
 async fn delete_removes_key_and_answers_missing() {
     let fixture = Fixture::plain().await;
-    assert_eq!(status(&fixture.put("/k/a", r#"{"value":"v"}"#).await), 200);
+    assert_eq!(status(&fixture.put("/k/a", r#"{"value":"v"}"#).await), 201);
 
     let deleted = fixture.send(&request("DELETE", "/k/a", &[], "")).await;
     assert_eq!(status(&deleted), 204);
@@ -613,7 +618,7 @@ async fn put_overwrite_changes_etag_and_body() {
 async fn put_zero_ttl_expires_immediately() {
     let fixture = Fixture::plain().await;
     let put = fixture.put("/k/a", r#"{"value":"v","ttl_ms":0}"#).await;
-    assert_eq!(status(&put), 200);
+    assert_eq!(status(&put), 201);
     assert_eq!(header(&put, "Cache-Control"), Some("max-age=0"));
     assert_eq!(status(&fixture.get("/k/a").await), 404, "expired at once");
 }
@@ -631,7 +636,7 @@ async fn content_length_and_connection_headers() {
     wire_ok(&missing);
 
     let put = fixture.put("/k/c", r#"{"value":"v"}"#).await;
-    assert_eq!(status(&put), 200);
+    assert_eq!(status(&put), 201);
     wire_ok(&put);
     let etag = header(&put, "ETag").expect("etag").to_owned();
 
@@ -660,13 +665,29 @@ async fn known_routes_reject_wrong_methods() {
     let fixture = Fixture::plain().await;
     let events = fixture.send(&request("POST", "/events", &[], "")).await;
     assert_eq!(status(&events), 405);
-    assert_eq!(header(&events, "Allow"), Some("GET"));
+    assert_eq!(header(&events, "Allow"), Some("GET, HEAD"));
 
     let metrics = fixture.send(&request("POST", "/metrics", &[], "")).await;
     assert_eq!(status(&metrics), 405);
-    assert_eq!(header(&metrics, "Allow"), Some("GET"));
+    assert_eq!(header(&metrics, "Allow"), Some("GET, HEAD"));
 
     let key = fixture.send(&request("PATCH", "/k/x", &[], "")).await;
     assert_eq!(status(&key), 405);
     assert_eq!(header(&key, "Allow"), Some("GET, HEAD, PUT, DELETE"));
+}
+
+#[tokio::test]
+async fn throttling_precedes_auth() {
+    let fixture = Fixture::start(Config {
+        token: Some("s3cret".to_owned()),
+        rate_limit: 2,
+        ..Config::tests()
+    })
+    .await;
+    for index in 0..2 {
+        let raw = fixture.get("/metrics").await;
+        assert_eq!(status(&raw), 401, "unauthenticated {index}: {raw}");
+    }
+    let limited = fixture.get("/metrics").await;
+    assert_eq!(status(&limited), 429, "raw={limited}");
 }

@@ -62,7 +62,7 @@ async fn head_and_body_in_separate_writes() {
     stream.write_all(body.as_bytes()).await.unwrap();
     let mut buffer = Vec::new();
     let response = read_response(&mut stream, &mut buffer).await;
-    assert_eq!(status(&response), 200);
+    assert_eq!(status(&response), 201);
     assert_eq!(json_body(&response), json!({ "ok": true }));
 }
 
@@ -83,7 +83,7 @@ async fn content_length_bounds_pipelined_requests() {
         .unwrap();
     let mut buffer = Vec::new();
     let put = read_response(&mut stream, &mut buffer).await;
-    assert_eq!(status(&put), 200);
+    assert_eq!(status(&put), 201);
     assert!(!body(&put).contains("GET /k/pipe"));
     let get = read_response(&mut stream, &mut buffer).await;
     assert_eq!(status(&get), 200);
@@ -156,7 +156,7 @@ async fn header_names_case_insensitive_and_values_trimmed() {
         body
     );
     let response = fixture.send(&raw).await;
-    assert_eq!(status(&response), 200);
+    assert_eq!(status(&response), 201);
     assert_eq!(header(&response, "connection"), Some("close"));
 }
 
@@ -233,7 +233,7 @@ async fn key_of_512_bytes_is_accepted() {
     let key = "a".repeat(512);
     let path = format!("/k/{key}");
     let put = fixture.put(&path, r#"{"value":1}"#).await;
-    assert_eq!(status(&put), 200);
+    assert_eq!(status(&put), 201);
     let get = fixture.get(&path).await;
     assert_eq!(status(&get), 200);
     assert_eq!(json_body(&get), json!(1));
@@ -243,7 +243,7 @@ async fn key_of_512_bytes_is_accepted() {
 async fn percent_encoded_space_round_trips() {
     let fixture = Fixture::plain().await;
     let put = fixture.put("/k/a%20b", r#"{"value":"space"}"#).await;
-    assert_eq!(status(&put), 200);
+    assert_eq!(status(&put), 201);
     let get = fixture.get("/k/a%20b").await;
     assert_eq!(json_body(&get), json!("space"));
 }
@@ -252,7 +252,7 @@ async fn percent_encoded_space_round_trips() {
 async fn percent_encoded_slash_round_trips() {
     let fixture = Fixture::plain().await;
     let put = fixture.put("/k/a%2Fb", r#"{"value":"slash"}"#).await;
-    assert_eq!(status(&put), 200);
+    assert_eq!(status(&put), 201);
     let get = fixture.get("/k/a%2Fb").await;
     assert_eq!(json_body(&get), json!("slash"));
 }
@@ -261,7 +261,7 @@ async fn percent_encoded_slash_round_trips() {
 async fn percent_encoded_percent_round_trips() {
     let fixture = Fixture::plain().await;
     let put = fixture.put("/k/a%25b", r#"{"value":"percent"}"#).await;
-    assert_eq!(status(&put), 200);
+    assert_eq!(status(&put), 201);
     let get = fixture.get("/k/a%25b").await;
     assert_eq!(json_body(&get), json!("percent"));
 }
@@ -280,7 +280,7 @@ async fn broken_percent_escapes_are_rejected() {
 async fn plus_stays_a_literal_plus() {
     let fixture = Fixture::plain().await;
     let put = fixture.put("/k/a+b", r#"{"value":"plus"}"#).await;
-    assert_eq!(status(&put), 200);
+    assert_eq!(status(&put), 201);
     let get = fixture.get("/k/a+b").await;
     assert_eq!(json_body(&get), json!("plus"));
     let literal = fixture
@@ -297,7 +297,7 @@ async fn plus_stays_a_literal_plus() {
 async fn head_matches_get_metadata_without_body() {
     let fixture = Fixture::plain().await;
     let put = fixture.put("/k/head", r#"{"value":"meta"}"#).await;
-    assert_eq!(status(&put), 200);
+    assert_eq!(status(&put), 201);
     let get = fixture.get("/k/head").await;
     let head = fixture.send(&request("HEAD", "/k/head", &[], "")).await;
     assert_eq!(status(&head), 200);
@@ -310,6 +310,94 @@ async fn head_matches_get_metadata_without_body() {
         "HEAD must describe the body length it omits"
     );
     assert_eq!(body(&head), "");
+}
+
+#[tokio::test]
+async fn not_modified_and_no_content_omit_content_length() {
+    // RFC 9110 8.6: a 304 may only repeat the selected representation's length and
+    // this fixture never knows it, so the field must be absent; 204 never has one.
+    let fixture = Fixture::plain().await;
+    let put = fixture.put("/k/nolen", r#"{"value":1}"#).await;
+    let etag = header(&put, "ETag").unwrap().to_owned();
+    let unchanged = fixture
+        .send(&request("GET", "/k/nolen", &[("If-None-Match", &etag)], ""))
+        .await;
+    assert_eq!(status(&unchanged), 304, "raw={unchanged}");
+    assert_eq!(header(&unchanged, "Content-Length"), None, "304");
+
+    let removed = fixture.send(&request("DELETE", "/k/nolen", &[], "")).await;
+    assert_eq!(status(&removed), 204, "raw={removed}");
+    assert_eq!(header(&removed, "Content-Length"), None, "204");
+}
+
+#[tokio::test]
+async fn head_describes_the_body_on_every_route() {
+    let fixture = Fixture::plain().await;
+    fixture.put("/k/one", r#"{"value":1}"#).await;
+    for route in [
+        "/k/one",
+        "/k/missing",
+        "/health",
+        "/keys",
+        "/metrics",
+        "/events?count=2",
+    ] {
+        let get = fixture.get(route).await;
+        let head = fixture.send(&request("HEAD", route, &[], "")).await;
+        assert_eq!(status(&head), status(&get), "{route}");
+        assert_eq!(body(&head), "", "{route} must omit the body");
+        assert_eq!(
+            header(&head, "Content-Length"),
+            Some(body(&get).len().to_string().as_str()),
+            "{route} must describe the omitted body"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bare_lf_request_is_accepted() {
+    // RFC 9112 2.2 allows a recipient to tolerate a bare LF as the line terminator.
+    let fixture = Fixture::plain().await;
+    let raw = "GET /health HTTP/1.1\nHost: fixture\nConnection: close\n\n";
+    let response = fixture.send(raw).await;
+    assert_eq!(status(&response), 200, "raw={response}");
+    assert_eq!(json_body(&response)["status"].as_str(), Some("ok"));
+}
+
+#[tokio::test]
+async fn events_resume_after_last_event_id() {
+    let fixture = Fixture::plain().await;
+    let all = fixture.get("/events?count=3").await;
+    assert_eq!(body(&all).matches("id: ").count(), 3);
+    let resumed = fixture
+        .send(&request(
+            "GET",
+            "/events?count=3",
+            &[("Last-Event-ID", "1")],
+            "",
+        ))
+        .await;
+    assert_eq!(status(&resumed), 200);
+    assert_eq!(body(&resumed), "id: 2\ndata: {\"n\":2}\n\n");
+}
+
+#[tokio::test]
+async fn put_rejects_a_non_json_content_type() {
+    // RFC 9110 15.5.16: a representation the target cannot process is a 415.
+    let fixture = Fixture::plain().await;
+    let response = fixture
+        .send(&request(
+            "PUT",
+            "/k/text",
+            &[("Content-Type", "text/plain")],
+            r#"{"value":1}"#,
+        ))
+        .await;
+    assert_eq!(status(&response), 415, "raw={response}");
+    assert_eq!(
+        json_body(&response)["error"].as_str(),
+        Some("unsupported media type")
+    );
 }
 
 #[tokio::test]
@@ -344,7 +432,7 @@ async fn get_on_root_is_405_with_post_allow() {
 async fn delete_with_body_is_ignored_safely() {
     let fixture = Fixture::plain().await;
     let put = fixture.put("/k/gone", r#"{"value":1}"#).await;
-    assert_eq!(status(&put), 200);
+    assert_eq!(status(&put), 201);
     let response = fixture
         .send(&request("DELETE", "/k/gone", &[], r#"{"value":2}"#))
         .await;
@@ -453,7 +541,7 @@ async fn large_body_round_trips() {
     let value = "x".repeat(200_000);
     let body = json!({ "value": value }).to_string();
     let put = fixture.put("/k/big", &body).await;
-    assert_eq!(status(&put), 200);
+    assert_eq!(status(&put), 201);
     let get = fixture.get("/k/big").await;
     assert_eq!(status(&get), 200);
     assert_eq!(json_body(&get), json!(value));
@@ -550,7 +638,7 @@ async fn keys_listing_is_bounded_and_sorted() {
     let fixture = Fixture::plain().await;
     for name in ["b", "a", "c"] {
         let put = fixture.put(&format!("/k/{name}"), r#"{"value":1}"#).await;
-        assert_eq!(status(&put), 200);
+        assert_eq!(status(&put), 201);
     }
     let all = fixture.get("/keys").await;
     assert_eq!(status(&all), 200);
@@ -622,5 +710,52 @@ async fn if_none_match_star_blocks_replacing_an_existing_key() {
             r#"{"value":3}"#,
         ))
         .await;
-    assert_eq!(status(&created), 200, "raw={created}");
+    assert_eq!(status(&created), 201, "raw={created}");
+}
+
+#[tokio::test]
+async fn obs_fold_header_is_rejected() {
+    let fixture = Fixture::plain().await;
+    let raw = fixture
+        .send("GET /health HTTP/1.1\r\nHost: fixture\r\nX-Test: one\r\n two\r\nConnection: close\r\n\r\n")
+        .await;
+    assert_eq!(status(&raw), 400, "raw={raw}");
+}
+
+#[tokio::test]
+async fn http_1_1_requires_exactly_one_host() {
+    let fixture = Fixture::plain().await;
+    let missing = fixture
+        .send("GET /health HTTP/1.1\r\nConnection: close\r\n\r\n")
+        .await;
+    assert_eq!(status(&missing), 400, "raw={missing}");
+    let duplicate = fixture
+        .send("GET /health HTTP/1.1\r\nHost: fixture\r\nHost: other\r\nConnection: close\r\n\r\n")
+        .await;
+    assert_eq!(status(&duplicate), 400, "raw={duplicate}");
+}
+
+#[tokio::test]
+async fn absolute_form_target_is_accepted() {
+    let fixture = Fixture::plain().await;
+    let raw = fixture
+        .send("GET http://fixture/health?full=1 HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n")
+        .await;
+    assert_eq!(status(&raw), 200, "raw={raw}");
+}
+
+#[tokio::test]
+async fn connection_token_list_honors_close() {
+    let fixture = Fixture::plain().await;
+    let mut stream = connect(&fixture).await;
+    stream
+        .write_all(
+            b"GET /health HTTP/1.1\r\nHost: fixture\r\nConnection: keep-alive, close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut buffer = Vec::new();
+    let raw = read_response(&mut stream, &mut buffer).await;
+    assert_eq!(status(&raw), 200, "raw={raw}");
+    expect_eof(&mut stream, &mut buffer).await;
 }
