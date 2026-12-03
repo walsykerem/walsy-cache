@@ -1,24 +1,103 @@
-// Minimal in-memory walsy-protocol cache server used by the bench harness.
+// In-memory walsy-protocol cache server with plain HTTP cache semantics.
 //
-// Accepts POST bodies that are JSON command arrays such as ["SET","k","v"] and
-// answers {"result": ...}. A batch such as [["GET","a"],["GET","b"]] is answered
-// with one {"result": ...} entry per command. Connections are kept alive.
+// `POST /` keeps the command protocol: a JSON command array such as
+// ["SET","k","v"] answers {"result": ...}, a batch such as [["GET","a"],["GET","b"]]
+// answers one {"result": ...} per command. The REST face is `PUT/GET/HEAD/DELETE
+// /k/{key}` with ETag, Last-Modified, Cache-Control and conditional requests.
+// Connections are kept alive unless the client asks to close.
 use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const DEFAULT_ADDR: &str = "127.0.0.1:8123";
+const MAX_HEAD: usize = 64 * 1024;
+const MAX_BODY: usize = 8 * 1024 * 1024;
+const MAX_KEY: usize = 512;
+const ONE_YEAR: u64 = 31_536_000;
 
 struct Entry {
     value: Value,
     expires: Option<Instant>,
 }
 
-type Store = Arc<Mutex<HashMap<String, Entry>>>;
+#[derive(Default)]
+struct Metrics {
+    hits: u64,
+    misses: u64,
+    stale: u64,
+    not_modified: u64,
+    evictions: u64,
+    rate_limited: u64,
+}
+
+struct Meta {
+    etag: String,
+    modified: u64,
+}
+
+#[derive(Default)]
+struct State {
+    map: HashMap<String, Entry>,
+    recency: HashMap<String, u64>,
+    meta: HashMap<String, Meta>,
+    tick: u64,
+    metrics: Metrics,
+}
+
+// Command handlers inherited from the original fixture address the store as a map,
+// so the state dereferences to one; only the REST face uses the extra bookkeeping.
+impl Deref for State {
+    type Target = HashMap<String, Entry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl DerefMut for State {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.map
+    }
+}
+
+struct Config {
+    token: Option<String>,
+    admin_token: Option<String>,
+    rate_limit: u32,
+    stale_window: Duration,
+    max_entries: usize,
+}
+
+impl Config {
+    fn from_env() -> Self {
+        Self {
+            token: std::env::var("WALSY_TOKEN").ok(),
+            admin_token: std::env::var("WALSY_ADMIN_TOKEN").ok(),
+            rate_limit: std::env::var("WALSY_RATE_LIMIT")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0),
+            stale_window: Duration::from_millis(
+                std::env::var("WALSY_STALE_WINDOW_MS")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0),
+            ),
+            max_entries: std::env::var("WALSY_MAX_ENTRIES")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0),
+        }
+    }
+}
+
+type Store = Arc<Mutex<State>>;
 
 fn as_int(value: &Value) -> Option<i64> {
     match value {
@@ -684,12 +763,629 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-async fn serve(mut stream: TcpStream, store: Store) {
-    let mut buffer = Vec::new();
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Unknown",
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) - 719_468
+}
+
+fn http_date(secs: u64) -> String {
+    const WEEK: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTH: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = (secs / 86_400) as i64;
+    let clock = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let week = WEEK[(days + 4).rem_euclid(7) as usize];
+    format!(
+        "{week}, {day:02} {} {year:04} {:02}:{:02}:{:02} GMT",
+        MONTH[(month - 1) as usize],
+        clock / 3_600,
+        (clock % 3_600) / 60,
+        clock % 60
+    )
+}
+
+fn parse_http_date(text: &str) -> Option<u64> {
+    const MONTH: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    let day: u32 = parts[0].split(',').next()?.trim_start().parse().ok()?;
+    let month = MONTH.iter().position(|name| name == &parts[1])? as u32 + 1;
+    let year: i64 = parts[2].parse().ok()?;
+    let clock: Vec<u64> = parts[3]
+        .split(':')
+        .map(|part| part.parse().ok())
+        .collect::<Option<_>>()?;
+    if clock.len() != 3 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some((days as u64) * 86_400 + clock[0] * 3_600 + clock[1] * 60 + clock[2])
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = bytes.get(index + 1..index + 3)?;
+            let byte = u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+            out.push(byte);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn fnv(value: &Value, seed: u64) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ seed;
+    for byte in value.to_string().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+struct Request {
+    method: String,
+    path: String,
+    query: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    keep_alive: bool,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(field, _)| *field == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn param(&self, name: &str) -> Option<&str> {
+        self.query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(field, _)| *field == name)
+            .map(|(_, value)| value)
+    }
+
+    fn max_stale(&self) -> Option<u64> {
+        let directive = self
+            .header("cache-control")?
+            .split(',')
+            .map(str::trim)
+            .find(|part| part.starts_with("max-stale"))?;
+        match directive.split_once('=') {
+            Some((_, value)) => value.trim().parse().ok(),
+            None => Some(u64::MAX),
+        }
+    }
+}
+
+fn parse_request(head: &str, body: Vec<u8>) -> Option<Request> {
+    let mut lines = head.split("\r\n");
+    let mut start = lines.next()?.split_whitespace();
+    let method = start.next()?.to_owned();
+    let target = start.next()?.to_owned();
+    let version = start.next()?.to_owned();
+    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    let mut headers = Vec::new();
+    for line in lines {
+        let (name, value) = line.split_once(':')?;
+        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+    }
+    let keep_alive = match headers
+        .iter()
+        .find(|(name, _)| name == "connection")
+        .map(|(_, value)| value.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("close") => false,
+        Some("keep-alive") => true,
+        _ => !version.eq_ignore_ascii_case("HTTP/1.0"),
+    };
+    Some(Request {
+        method,
+        path: path.to_owned(),
+        query: query.to_owned(),
+        headers,
+        body,
+        keep_alive,
+    })
+}
+
+struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Response {
+    fn new(status: u16) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    fn json(status: u16, value: Value) -> Self {
+        let mut response = Self::new(status);
+        response.header("Content-Type", "application/json");
+        response.body = value.to_string().into_bytes();
+        response
+    }
+
+    fn header(&mut self, name: &str, value: &str) -> &mut Self {
+        self.headers.push((name.to_owned(), value.to_owned()));
+        self
+    }
+}
+
+fn render(response: &Response, keep_alive: bool) -> Vec<u8> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\n",
+        response.status,
+        reason(response.status)
+    );
+    for (name, value) in &response.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
+    head.push_str(if keep_alive {
+        "Connection: keep-alive\r\n"
+    } else {
+        "Connection: close\r\n"
+    });
+    head.push_str("\r\n");
+    let mut bytes = head.into_bytes();
+    bytes.extend_from_slice(&response.body);
+    bytes
+}
+
+fn method_not_allowed(allowed: &str) -> Response {
+    let mut response = Response::json(405, json!({ "error": "method not allowed" }));
+    response.header("Allow", allowed);
+    response
+}
+
+type Limiter = Arc<Mutex<HashMap<SocketAddr, (Instant, u32)>>>;
+
+fn limited(limiter: &Limiter, peer: Option<SocketAddr>, limit: u32) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    let Some(peer) = peer else {
+        return false;
+    };
+    let mut bucket = limiter.lock().unwrap();
+    let now = Instant::now();
+    let entry = bucket.entry(peer).or_insert((now, 0));
+    if now.duration_since(entry.0) >= Duration::from_secs(1) {
+        *entry = (now, 0);
+    }
+    entry.1 += 1;
+    entry.1 > limit
+}
+
+fn touch(state: &mut State, name: &str) {
+    state.tick += 1;
+    let tick = state.tick;
+    state.recency.insert(name.to_owned(), tick);
+}
+
+fn evict(state: &mut State, max_entries: usize) {
+    if max_entries == 0 {
+        return;
+    }
+    while state.map.len() > max_entries {
+        let victim = match state
+            .recency
+            .iter()
+            .filter(|(name, _)| state.map.contains_key(*name))
+            .min_by_key(|(_, tick)| *tick)
+            .map(|(name, _)| name.clone())
+        {
+            Some(name) => name,
+            None => state.map.keys().next().cloned().unwrap_or_default(),
+        };
+        state.map.remove(&victim);
+        state.meta.remove(&victim);
+        state.recency.remove(&victim);
+        state.metrics.evictions += 1;
+    }
+}
+
+fn meta_for(state: &mut State, name: &str) -> Option<Meta> {
+    if let Some(meta) = state.meta.get(name) {
+        return Some(Meta {
+            etag: meta.etag.clone(),
+            modified: meta.modified,
+        });
+    }
+    let value = state.map.get(name)?.value.clone();
+    let meta = Meta {
+        etag: format!("\"{:016x}\"", fnv(&value, state.tick)),
+        modified: now_secs(),
+    };
+    state.meta.insert(
+        name.to_owned(),
+        Meta {
+            etag: meta.etag.clone(),
+            modified: meta.modified,
+        },
+    );
+    Some(meta)
+}
+
+fn etag_matches(list: &str, etag: &str) -> bool {
+    let naked = |tag: &str| {
+        tag.trim()
+            .trim_start_matches("W/")
+            .trim_matches('"')
+            .to_owned()
+    };
+    let ours = naked(etag);
+    list.split(',')
+        .any(|part| part.trim() == "*" || naked(part) == ours)
+}
+
+fn command(store: &Store, request: &Request) -> Response {
+    let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
+        return Response::json(400, json!({ "error": "invalid json" }));
+    };
+    Response::json(200, run_batch(store, &body))
+}
+
+fn metrics(store: &Store) -> Value {
+    let state = store.lock().unwrap();
+    let metrics = &state.metrics;
+    let entries = state.map.values().filter(|entry| live(entry)).count();
+    let ratio = |part: u64, whole: u64| {
+        if whole == 0 {
+            0.0
+        } else {
+            part as f64 / whole as f64
+        }
+    };
+    json!({
+        "hits": metrics.hits,
+        "misses": metrics.misses,
+        "stale": metrics.stale,
+        "not_modified": metrics.not_modified,
+        "evictions": metrics.evictions,
+        "rate_limited": metrics.rate_limited,
+        "entries": entries,
+        "hit_ratio": ratio(metrics.hits, metrics.hits + metrics.misses),
+    })
+}
+
+fn put(store: &Store, name: &str, request: &Request, config: &Config) -> Response {
+    let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
+        return Response::json(400, json!({ "error": "invalid json" }));
+    };
+    let Some(value) = body.get("value").cloned() else {
+        return Response::json(400, json!({ "error": "missing value" }));
+    };
+    let ttl_ms = match body.get("ttl_ms") {
+        Some(raw) => match raw.as_u64() {
+            Some(ms) => Some(ms),
+            None => return Response::json(400, json!({ "error": "invalid ttl_ms" })),
+        },
+        None => None,
+    };
+    let mut state = store.lock().unwrap();
+    let expires = ttl_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    state.map.insert(
+        name.to_owned(),
+        Entry {
+            value: value.clone(),
+            expires,
+        },
+    );
+    touch(&mut state, name);
+    let tick = state.tick;
+    state.meta.insert(
+        name.to_owned(),
+        Meta {
+            etag: format!("\"{:016x}\"", fnv(&value, tick)),
+            modified: now_secs(),
+        },
+    );
+    evict(&mut state, config.max_entries);
+    let mut response = Response::json(200, json!({ "ok": true }));
+    let max_age = ttl_ms.map_or(0, |ms| ms.div_ceil(1000));
+    response
+        .header("ETag", &state.meta[name].etag)
+        .header("Last-Modified", &http_date(state.meta[name].modified))
+        .header("Cache-Control", &format!("max-age={max_age}"))
+        .header("X-Cache", "MISS");
+    response
+}
+
+fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> Response {
+    let now = Instant::now();
+    let mut state = store.lock().unwrap();
+    let Some((value, expires)) = state
+        .map
+        .get(name)
+        .map(|entry| (entry.value.clone(), entry.expires))
+    else {
+        state.metrics.misses += 1;
+        let mut response = Response::json(404, json!({ "error": "not found" }));
+        response
+            .header("Cache-Control", "no-store")
+            .header("X-Cache", "MISS");
+        return response;
+    };
+    let fresh = expires.map_or(true, |at| at > now);
+    if !fresh {
+        let stale_ok = expires.is_some_and(|at| at + config.stale_window > now)
+            && config.stale_window > Duration::ZERO
+            && request
+                .max_stale()
+                .is_some_and(|max| max >= now.duration_since(expires.unwrap()).as_secs());
+        if !stale_ok {
+            state.map.remove(name);
+            state.meta.remove(name);
+            state.recency.remove(name);
+            state.metrics.misses += 1;
+            let mut response = Response::json(404, json!({ "error": "not found" }));
+            response
+                .header("Cache-Control", "no-store")
+                .header("X-Cache", "MISS");
+            return response;
+        }
+    }
+    touch(&mut state, name);
+    let Some(meta) = meta_for(&mut state, name) else {
+        state.metrics.misses += 1;
+        return Response::json(404, json!({ "error": "not found" }));
+    };
+    let max_age = if fresh {
+        expires.map_or(ONE_YEAR, |at| {
+            let rem = at.saturating_duration_since(now);
+            rem.as_secs() + u64::from(rem.subsec_nanos() > 0)
+        })
+    } else {
+        0
+    };
+    let conditional = request
+        .header("if-none-match")
+        .is_some_and(|list| etag_matches(list, &meta.etag))
+        || request
+            .header("if-modified-since")
+            .and_then(parse_http_date)
+            .is_some_and(|at| meta.modified <= at);
+    if fresh && conditional {
+        state.metrics.not_modified += 1;
+        state.metrics.hits += 1;
+        let mut response = Response::new(304);
+        response
+            .header("ETag", &meta.etag)
+            .header("Last-Modified", &http_date(meta.modified))
+            .header("Cache-Control", &format!("max-age={max_age}"))
+            .header("X-Cache", "HIT");
+        return response;
+    }
+    if fresh {
+        state.metrics.hits += 1;
+    } else {
+        state.metrics.stale += 1;
+    }
+    let mut response = Response::new(200);
+    response
+        .header("ETag", &meta.etag)
+        .header("Last-Modified", &http_date(meta.modified))
+        .header("Cache-Control", &format!("max-age={max_age}"))
+        .header("X-Cache", if fresh { "HIT" } else { "STALE" });
+    if !fresh {
+        response.header("Warning", "110 - \"Response is Stale\"");
+    }
+    if request.method != "HEAD" {
+        response.header("Content-Type", "application/json");
+        response.body = value.to_string().into_bytes();
+    }
+    response
+}
+
+fn delete(store: &Store, name: &str) -> Response {
+    let mut state = store.lock().unwrap();
+    let removed = state.map.remove(name).is_some();
+    state.meta.remove(name);
+    state.recency.remove(name);
+    if removed {
+        Response::new(204)
+    } else {
+        let mut response = Response::json(404, json!({ "error": "not found" }));
+        response.header("Cache-Control", "no-store");
+        response
+    }
+}
+
+fn events(request: &Request) -> Response {
+    let count = request
+        .param("count")
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(1)
+        .min(1_000);
+    let mut body = String::new();
+    for index in 0..count {
+        body.push_str(&format!("id: {index}\ndata: {{\"n\":{index}}}\n\n"));
+    }
+    let mut response = Response::new(200);
+    response
+        .header("Content-Type", "text/event-stream")
+        .header("Cache-Control", "no-store");
+    response.body = body.into_bytes();
+    response
+}
+
+fn error_route(code: u16) -> Response {
+    const ALLOWED: [u16; 9] = [400, 401, 403, 404, 429, 500, 502, 503, 504];
+    if !ALLOWED.contains(&code) {
+        return Response::json(404, json!({ "error": "not found" }));
+    }
+    let mut response = Response::json(code, json!({ "error": reason(code) }));
+    response.header("X-Cache", "MISS");
+    response
+}
+
+fn handle(
+    store: &Store,
+    config: &Config,
+    limiter: &Limiter,
+    peer: Option<SocketAddr>,
+    request: &Request,
+) -> Response {
+    if let Some(token) = &config.token {
+        let valid = request.header("authorization").is_some_and(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .is_some_and(|given| given == token)
+        });
+        if !valid {
+            let mut response = Response::json(401, json!({ "error": "unauthorized" }));
+            response.header("WWW-Authenticate", "Bearer");
+            return response;
+        }
+    }
+    if limited(limiter, peer, config.rate_limit) {
+        store.lock().unwrap().metrics.rate_limited += 1;
+        let mut response = Response::json(429, json!({ "error": "too many requests" }));
+        response.header("Retry-After", "1");
+        return response;
+    }
+    let path = request.path.as_str();
+    if path == "/" || path == "/pipeline" {
+        return if request.method == "POST" {
+            command(store, request)
+        } else {
+            method_not_allowed("POST")
+        };
+    }
+    if let Some(code) = path.strip_prefix("/error/") {
+        return if request.method == "GET" {
+            match code.parse() {
+                Ok(code) => error_route(code),
+                Err(_) => Response::json(404, json!({ "error": "not found" })),
+            }
+        } else {
+            method_not_allowed("GET")
+        };
+    }
+    let metrics_call = path == "/metrics" || path == "/admin/metrics";
+    if metrics_call {
+        if request.method != "GET" {
+            return method_not_allowed("GET");
+        }
+        if path == "/admin/metrics" {
+            if let Some(admin) = &config.admin_token {
+                let valid = request.header("authorization").is_some_and(|value| {
+                    value
+                        .strip_prefix("Bearer ")
+                        .is_some_and(|given| given == admin)
+                });
+                if !valid {
+                    return Response::json(401, json!({ "error": "unauthorized" }));
+                }
+            }
+        }
+        let mut response = Response::json(200, metrics(store));
+        response.header("Cache-Control", "no-store");
+        return response;
+    }
+    if path == "/events" {
+        return if request.method == "GET" {
+            events(request)
+        } else {
+            method_not_allowed("GET")
+        };
+    }
+    if let Some(raw) = path.strip_prefix("/k/") {
+        let Some(name) = percent_decode(raw) else {
+            return Response::json(400, json!({ "error": "invalid key" }));
+        };
+        if name.is_empty() || name.len() > MAX_KEY {
+            return Response::json(400, json!({ "error": "invalid key" }));
+        }
+        return match request.method.as_str() {
+            "GET" | "HEAD" => read_rest(store, &name, request, config),
+            "PUT" => put(store, &name, request, config),
+            "DELETE" => delete(store, &name),
+            _ => method_not_allowed("GET, HEAD, PUT, DELETE"),
+        };
+    }
+    Response::json(404, json!({ "error": "not found" }))
+}
+
+async fn serve(mut stream: TcpStream, store: Store, config: Arc<Config>, limiter: Limiter) {
+    let peer = stream.peer_addr().ok();
+    let mut buffer: Vec<u8> = Vec::new();
     loop {
         let head_end = loop {
             if let Some(index) = find(&buffer, b"\r\n\r\n") {
                 break index;
+            }
+            if buffer.len() > MAX_HEAD {
+                let response = Response::json(413, json!({ "error": "payload too large" }));
+                let _ = stream.write_all(&render(&response, false)).await;
+                return;
             }
             let mut chunk = [0u8; 4096];
             match stream.read(&mut chunk).await {
@@ -697,12 +1393,24 @@ async fn serve(mut stream: TcpStream, store: Store) {
                 Ok(count) => buffer.extend_from_slice(&chunk[..count]),
             }
         };
-        let head = String::from_utf8_lossy(&buffer[..head_end]).to_lowercase();
-        let length: usize = head
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length:"))
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(0);
+        let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
+        let mut length = 0usize;
+        let mut invalid = false;
+        for line in head.split("\r\n") {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    match value.trim().parse::<usize>() {
+                        Ok(parsed) if parsed <= MAX_BODY => length = parsed,
+                        _ => invalid = true,
+                    }
+                }
+            }
+        }
+        if invalid {
+            let response = Response::json(413, json!({ "error": "payload too large" }));
+            let _ = stream.write_all(&render(&response, false)).await;
+            return;
+        }
         let body_start = head_end + 4;
         while buffer.len() < body_start + length {
             let mut chunk = [0u8; 4096];
@@ -711,18 +1419,25 @@ async fn serve(mut stream: TcpStream, store: Store) {
                 Ok(count) => buffer.extend_from_slice(&chunk[..count]),
             }
         }
-        let body: Value =
-            serde_json::from_slice(&buffer[body_start..body_start + length]).unwrap_or(Value::Null);
-        let payload = run_batch(&store, &body).to_string();
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
-            payload.len(),
-            payload
-        );
-        if stream.write_all(reply.as_bytes()).await.is_err() {
+        let body = buffer[body_start..body_start + length].to_vec();
+        buffer.drain(..body_start + length);
+        let Some(request) = parse_request(&head, body) else {
+            let response = Response::json(400, json!({ "error": "bad request" }));
+            let _ = stream.write_all(&render(&response, false)).await;
+            return;
+        };
+        let response = handle(&store, &config, &limiter, peer, &request);
+        let keep_alive = request.keep_alive;
+        if stream
+            .write_all(&render(&response, keep_alive))
+            .await
+            .is_err()
+        {
             return;
         }
-        buffer.drain(..body_start + length);
+        if !keep_alive {
+            return;
+        }
     }
 }
 
@@ -730,11 +1445,18 @@ async fn serve(mut stream: TcpStream, store: Store) {
 async fn main() -> std::io::Result<()> {
     let addr = std::env::var("WALSY_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.to_owned());
     let listener = TcpListener::bind(&addr).await?;
-    println!("walsy cache server on {addr}");
-    let store: Store = Arc::new(Mutex::new(HashMap::new()));
+    println!("walsy cache server on {}", listener.local_addr()?);
+    let store: Store = Arc::new(Mutex::new(State::default()));
+    let config = Arc::new(Config::from_env());
+    let limiter: Limiter = Arc::new(Mutex::new(HashMap::new()));
     loop {
         let (stream, _) = listener.accept().await?;
-        tokio::spawn(serve(stream, store.clone()));
+        tokio::spawn(serve(
+            stream,
+            store.clone(),
+            config.clone(),
+            limiter.clone(),
+        ));
     }
 }
 
