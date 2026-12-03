@@ -236,17 +236,29 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
         .ok_or("ERR missing command")?
         .to_uppercase();
     let mut data = store.lock().unwrap();
+    let touched = mutation_keys(&name, args);
+    let before: Vec<_> = touched.iter().map(|key| snapshot(&data, key)).collect();
     let result = run_command(&mut data, &name, args);
-    // Every command-face write invalidates the cached validator and recency in
-    // the same critical section that mutates the map, then restamps recency so
-    // eviction still sees the key.
-    for touched in mutation_keys(&name, args) {
-        forget(&mut data, &touched);
-        if data.contains_key(&touched) {
-            touch(&mut data, &touched);
+    // A command-face write that actually changes a key invalidates its cached
+    // validator and recency in the same critical section that mutates the map,
+    // then restamps recency so eviction still sees the key. No-op or failed
+    // commands (e.g. SETNX on an existing key) keep the REST metadata intact.
+    for (key, before) in touched.iter().zip(before) {
+        if snapshot(&data, key) != before {
+            forget(&mut data, key);
+            if data.contains_key(key) {
+                touch(&mut data, key);
+            }
         }
     }
     result
+}
+
+fn snapshot(state: &State, name: &str) -> Option<(Value, Option<Instant>)> {
+    state
+        .map
+        .get(name)
+        .map(|entry| (entry.value.clone(), entry.expires))
 }
 
 fn run_command(data: &mut State, name: &str, args: &[Value]) -> Result<Value, String> {
@@ -265,17 +277,13 @@ fn run_command(data: &mut State, name: &str, args: &[Value]) -> Result<Value, St
             while index < args.len() {
                 match args[index].as_str().unwrap_or("").to_uppercase().as_str() {
                     "EX" => {
-                        expires = Some(
-                            Instant::now()
-                                + Duration::from_secs(as_uint(&args[index + 1]).unwrap_or(0)),
-                        );
+                        let delay = Duration::from_secs(as_uint(&args[index + 1]).unwrap_or(0));
+                        expires = Some(deadline(delay).ok_or("ERR invalid expire time")?);
                         index += 2;
                     }
                     "PX" => {
-                        expires = Some(
-                            Instant::now()
-                                + Duration::from_millis(as_uint(&args[index + 1]).unwrap_or(0)),
-                        );
+                        let delay = Duration::from_millis(as_uint(&args[index + 1]).unwrap_or(0));
+                        expires = Some(deadline(delay).ok_or("ERR invalid expire time")?);
                         index += 2;
                     }
                     _ => index += 1,
@@ -307,11 +315,12 @@ fn run_command(data: &mut State, name: &str, args: &[Value]) -> Result<Value, St
         }
         "SETEX" => {
             let seconds = args.get(2).and_then(as_uint).unwrap_or(0);
+            let expires = deadline(Duration::from_secs(seconds)).ok_or("ERR invalid expire time")?;
             data.insert(
                 key(args, 1),
                 Entry {
                     value: arg(args, 3),
-                    expires: Some(Instant::now() + Duration::from_secs(seconds)),
+                    expires: Some(expires),
                 },
             );
             json!("OK")
@@ -2062,6 +2071,26 @@ mod tests {
         assert!(matches("user:1", "*"));
         assert!(matches("*", "*?"));
         assert!(matches("user:1", "user:1"));
+        assert!(!matches("user:1", "user:2"));
+        assert!(!matches("user:1", "u?er:2"));
+        assert!(!matches("user:1", "user:*2"));
+    }
+}
+:?"));
+        assert!(matches("user:1", "*"));
+        assert!(matches("*", "*?"));
+        assert!(matches("user:1", "user:1"));
+        assert!(!matches("user:1", "user:2"));
+        assert!(!matches("user:1", "u?er:2"));
+        assert!(!matches("user:1", "user:*2"));
+    }
+}
+"));
+        assert!(!matches("user:1", "u?er:2"));
+        assert!(!matches("user:1", "user:*2"));
+    }
+}
+r:1", "user:1"));
         assert!(!matches("user:1", "user:2"));
         assert!(!matches("user:1", "u?er:2"));
         assert!(!matches("user:1", "user:*2"));
