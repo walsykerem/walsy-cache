@@ -256,7 +256,7 @@ pub fn build_query_command(wire: &str, name: &str, options: Option<&QueryOptions
             command.push(json!("NOCONTENT"));
         }
     }
-    if let Some(order_by) = &options.order_by {
+    if let Some(order_by) = options.order_by.as_ref().filter(|ob| !ob.is_empty()) {
         command.push(json!("ORDERBY"));
         for (field, direction) in order_by {
             command.push(json!(field));
@@ -882,6 +882,26 @@ mod tests {
                 json!("2"),
                 json!("a"),
                 json!("b"),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_order_by_does_not_send_a_dangling_token() {
+        let options = QueryOptions {
+            order_by: Some(vec![]),
+            score_func: Some(ScoreFunc::FieldValue("price".into())),
+            ..QueryOptions::default()
+        };
+        assert_eq!(
+            build_query_command("SEARCH.QUERY", "idx", Some(&options)),
+            vec![
+                json!("SEARCH.QUERY"),
+                json!("idx"),
+                json!("{}"),
+                json!("SCOREFUNC"),
+                json!("FIELDVALUE"),
+                json!("price"),
             ]
         );
     }
