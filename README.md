@@ -1,5 +1,12 @@
 # walsy-cache
 
+## Install
+
+```toml
+[dependencies]
+walsy-cache = "0.1"
+```
+
 Async Walsy client for the walsy HTTP protocol. Every command goes out as a
 JSON body to the configured base URL, and the response body is JSON-parsed
 recursively unless you disable automatic deserialization.
