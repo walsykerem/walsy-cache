@@ -436,6 +436,7 @@ fn decode_response_result(result: Value) -> Value {
 }
 
 fn merge_telemetry_header(headers: &mut Headers, key: &str, value: &str) {
+    let value = value.trim();
     if value.is_empty() {
         return;
     }
@@ -445,12 +446,26 @@ fn merge_telemetry_header(headers: &mut Headers, key: &str, value: &str) {
     {
         let mut seen: HashSet<String> =
             existing.1.split(',').map(|v| v.trim().to_owned()).collect();
-        if seen.insert(value.trim().to_owned()) {
+        if seen.insert(value.to_owned()) {
             existing.1 = format!("{},{}", existing.1, value);
         }
         return;
     }
     headers.push((key.to_owned(), value.to_owned()));
+}
+
+fn apply_sync_token(headers: &mut Headers, token: &str) {
+    if token.is_empty() {
+        return;
+    }
+    if let Some((_, value)) = headers
+        .iter_mut()
+        .find(|(name, _)| name.eq_ignore_ascii_case(SYNC_TOKEN_HEADER))
+    {
+        *value = token.to_owned();
+    } else {
+        headers.push((SYNC_TOKEN_HEADER.into(), token.to_owned()));
+    }
 }
 
 async fn read_event_stream(
@@ -459,7 +474,7 @@ async fn read_event_stream(
     cancelled: Option<Arc<AtomicBool>>,
 ) {
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut parser = EventStreamParser::default();
     while let Some(chunk) = stream.next().await {
         if cancelled
             .as_ref()
@@ -470,35 +485,83 @@ async fn read_event_stream(
         let Ok(bytes) = chunk else {
             break;
         };
-        buffer.push_str(&String::from_utf8_lossy(&bytes));
-        dispatch_complete_lines(&mut buffer, &on_message);
-        if buffer.len() > MAX_BUFFER_SIZE {
+        for message in parser.feed(&String::from_utf8_lossy(&bytes)) {
+            on_message(message);
+        }
+        if parser.buffered() > MAX_BUFFER_SIZE {
             eprintln!("Stream reading error: Buffer size exceeded (1MB)");
             break;
         }
     }
-    dispatch_trailing_line(&mut buffer, &on_message);
-}
-
-/// Dispatches every complete line, leaving a partial trailing line in `buffer`.
-fn dispatch_complete_lines(buffer: &mut String, on_message: &MessageHandler) {
-    while let Some(index) = buffer.find('\n') {
-        let line = buffer[..index].trim_end_matches('\r').to_owned();
-        buffer.drain(..=index);
-        dispatch_event_line(&line, on_message);
+    if let Some(message) = parser.finish() {
+        on_message(message);
     }
 }
 
-/// A stream can end without a trailing newline; its last event still counts.
-fn dispatch_trailing_line(buffer: &mut String, on_message: &MessageHandler) {
-    let line = buffer.trim_end_matches('\r').to_owned();
-    buffer.clear();
-    dispatch_event_line(&line, on_message);
+/// Incremental parser for the event-stream framing shared by the protocol.
+///
+/// Fields the client does not use (`event`, `id`, `retry`) are skipped, comments
+/// are ignored, and an unfinished block still delivers its data at end of stream.
+#[derive(Default)]
+struct EventStreamParser {
+    buffer: String,
+    data: String,
 }
 
-fn dispatch_event_line(line: &str, on_message: &MessageHandler) {
-    if let Some(data) = line.strip_prefix("data:") {
-        on_message(data.trim_start().to_owned());
+impl EventStreamParser {
+    fn buffered(&self) -> usize {
+        self.buffer.len()
+    }
+
+    fn feed(&mut self, chunk: &str) -> Vec<String> {
+        self.buffer.push_str(chunk);
+        let mut messages = Vec::new();
+        while let Some(index) = self.buffer.find('\n') {
+            let mut line = self.buffer[..index].to_owned();
+            self.buffer.drain(..=index);
+            if let Some(stripped) = line.strip_suffix('\r') {
+                line = stripped.to_owned();
+            }
+            if line.is_empty() {
+                if let Some(message) = self.take() {
+                    messages.push(message);
+                }
+                continue;
+            }
+            self.field(&line);
+        }
+        messages
+    }
+
+    fn field(&mut self, line: &str) {
+        if line.starts_with(':') {
+            return;
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+            None => (line, ""),
+        };
+        if field == "data" {
+            if !self.data.is_empty() {
+                self.data.push('\n');
+            }
+            self.data.push_str(value);
+        }
+    }
+
+    fn take(&mut self) -> Option<String> {
+        if self.data.is_empty() {
+            return None;
+        }
+        Some(std::mem::take(&mut self.data))
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        if !self.buffer.is_empty() {
+            let line = std::mem::take(&mut self.buffer);
+            self.field(line.strip_suffix('\r').unwrap_or(&line));
+        }
+        self.take()
     }
 }
 
@@ -509,14 +572,7 @@ impl Requester for HttpClient {
 
         if self.read_your_writes.load(Ordering::Relaxed) {
             let token = self.sync_token.lock().unwrap().clone();
-            if let Some((_, value)) = base_headers
-                .iter_mut()
-                .find(|(name, _)| name.eq_ignore_ascii_case(SYNC_TOKEN_HEADER))
-            {
-                *value = token;
-            } else {
-                base_headers.push((SYNC_TOKEN_HEADER.into(), token));
-            }
+            apply_sync_token(&mut base_headers, &token);
         }
 
         let mut request_headers =
@@ -758,21 +814,55 @@ mod tests {
     }
 
     #[test]
-    fn event_stream_flushes_a_final_line_without_newline() {
-        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
-        let sink = Arc::clone(&seen);
-        let handler: MessageHandler = Arc::new(move |line| sink.lock().unwrap().push(line));
+    fn event_stream_joins_multiline_data() {
+        let mut parser = EventStreamParser::default();
+        assert!(parser.feed("data: one\ndata: two\n").is_empty());
+        assert_eq!(parser.feed("\n"), vec!["one\ntwo".to_owned()]);
+    }
 
-        let mut buffer = String::from("data: first\n");
-        dispatch_complete_lines(&mut buffer, &handler);
-        buffer.push_str("data: second");
-        dispatch_complete_lines(&mut buffer, &handler);
-        assert_eq!(*seen.lock().unwrap(), vec!["first".to_owned()]);
+    #[test]
+    fn event_stream_ignores_comments_and_unused_fields() {
+        let mut parser = EventStreamParser::default();
+        let messages = parser.feed(": ping\nevent: message\nid: 7\nretry: 100\ndata:payload\n\n");
+        assert_eq!(messages, vec!["payload".to_owned()]);
+    }
 
-        dispatch_trailing_line(&mut buffer, &handler);
+    #[test]
+    fn event_stream_delivers_an_unterminated_block() {
+        let mut parser = EventStreamParser::default();
+        assert!(parser.feed("data: tail").is_empty());
+        assert_eq!(parser.finish(), Some("tail".to_owned()));
+        assert_eq!(parser.finish(), None);
+    }
+
+    #[test]
+    fn sync_token_header_is_skipped_when_empty() {
+        let mut headers: Headers = vec![("Content-Type".into(), "application/json".into())];
+        apply_sync_token(&mut headers, "");
+        assert_eq!(headers.len(), 1);
+        apply_sync_token(&mut headers, "token-1");
+        apply_sync_token(&mut headers, "token-2");
         assert_eq!(
-            *seen.lock().unwrap(),
-            vec!["first".to_owned(), "second".to_owned()]
+            headers,
+            vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("Walsy-Sync-Token".into(), "token-2".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn telemetry_values_are_not_duplicated() {
+        let mut headers: Headers = vec![("Walsy-Telemetry-Runtime".into(), "rust, rust".into())];
+        merge_telemetry_header(&mut headers, "Walsy-Telemetry-Runtime", "  rust  ");
+        assert_eq!(
+            headers,
+            vec![("Walsy-Telemetry-Runtime".into(), "rust, rust".into())]
+        );
+        merge_telemetry_header(&mut headers, "Walsy-Telemetry-Runtime", "tokio");
+        assert_eq!(
+            headers,
+            vec![("Walsy-Telemetry-Runtime".into(), "rust, rust,tokio".into())]
         );
     }
 }
