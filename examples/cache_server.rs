@@ -6,7 +6,7 @@
 // /k/{key}` with ETag, Last-Modified, Cache-Control and conditional requests.
 // Connections are kept alive unless the client asks to close.
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -39,6 +39,8 @@ struct Metrics {
 struct Meta {
     etag: String,
     modified: u64,
+    // Digest of the value the validator describes; a command write changes it.
+    digest: u64,
 }
 
 #[derive(Default)]
@@ -205,7 +207,7 @@ fn range_bounds(length: usize, start: Value, stop: Value) -> (usize, usize) {
     (start as usize, stop.min(len - 1) as usize + 1)
 }
 
-fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
+fn dispatch(store: &Store, args: &[Value], max_entries: usize) -> Result<Value, String> {
     let name = args
         .first()
         .and_then(Value::as_str)
@@ -703,7 +705,32 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
         }
         _ => return Err(format!("ERR unknown command {name}")),
     };
+    sync_command(&mut data, args, max_entries);
     Ok(result)
+}
+
+// Keeps REST recency, metadata and the entry limit in step with command-protocol writes.
+fn sync_command(state: &mut State, args: &[Value], max_entries: usize) {
+    if max_entries == 0 {
+        return;
+    }
+    let name = key(args, 1);
+    if state.map.contains_key(&name) {
+        touch(state, &name);
+    }
+    let map = &state.map;
+    state.recency.retain(|name, _| map.contains_key(name));
+    state.meta.retain(|name, _| map.contains_key(name));
+    let untracked: Vec<String> = state
+        .map
+        .keys()
+        .filter(|name| !state.recency.contains_key(*name))
+        .cloned()
+        .collect();
+    for name in untracked {
+        touch(state, &name);
+    }
+    evict(state, max_entries);
 }
 
 fn matches(name: &str, pattern: &str) -> bool {
@@ -735,13 +762,13 @@ fn matches(name: &str, pattern: &str) -> bool {
     p == pattern.len()
 }
 
-fn run_batch(store: &Store, body: &Value) -> Value {
+fn run_batch(store: &Store, body: &Value, max_entries: usize) -> Value {
     let commands = body.as_array().cloned().unwrap_or_default();
     if commands.first().is_some_and(Value::is_array) {
         let entries = commands
             .iter()
             .map(|command| match command.as_array() {
-                Some(args) => match dispatch(store, args) {
+                Some(args) => match dispatch(store, args, max_entries) {
                     Ok(result) => json!({ "result": result }),
                     Err(error) => json!({ "error": error }),
                 },
@@ -750,7 +777,7 @@ fn run_batch(store: &Store, body: &Value) -> Value {
             .collect::<Vec<Value>>();
         json!({ "result": entries })
     } else {
-        match dispatch(store, &commands) {
+        match dispatch(store, &commands, max_entries) {
             Ok(result) => json!({ "result": result }),
             Err(error) => json!({ "error": error }),
         }
@@ -1004,18 +1031,23 @@ fn method_not_allowed(allowed: &str) -> Response {
     response
 }
 
-type Limiter = Arc<Mutex<HashMap<SocketAddr, (Instant, u32)>>>;
+type Limiter = Arc<Mutex<HashMap<IpAddr, (Instant, u32)>>>;
 
 fn limited(limiter: &Limiter, peer: Option<SocketAddr>, limit: u32) -> bool {
     if limit == 0 {
         return false;
     }
-    let Some(peer) = peer else {
+    // Keyed by IP so reconnecting from a new source port does not reset the allowance.
+    let Some(ip) = peer.map(|addr| addr.ip()) else {
         return false;
     };
     let mut bucket = limiter.lock().unwrap();
     let now = Instant::now();
-    let entry = bucket.entry(peer).or_insert((now, 0));
+    // Drop buckets whose window has closed so connection churn cannot grow the map.
+    if bucket.len() >= 1024 {
+        bucket.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(1));
+    }
+    let entry = bucket.entry(ip).or_insert((now, 0));
     if now.duration_since(entry.0) >= Duration::from_secs(1) {
         *entry = (now, 0);
     }
@@ -1052,22 +1084,28 @@ fn evict(state: &mut State, max_entries: usize) {
 }
 
 fn meta_for(state: &mut State, name: &str) -> Option<Meta> {
-    if let Some(meta) = state.meta.get(name) {
-        return Some(Meta {
-            etag: meta.etag.clone(),
-            modified: meta.modified,
-        });
-    }
     let value = state.map.get(name)?.value.clone();
+    let digest = fnv(&value, 0);
+    if let Some(meta) = state.meta.get(name) {
+        if meta.digest == digest {
+            return Some(Meta {
+                etag: meta.etag.clone(),
+                modified: meta.modified,
+                digest,
+            });
+        }
+    }
     let meta = Meta {
         etag: format!("\"{:016x}\"", fnv(&value, state.tick)),
         modified: now_secs(),
+        digest,
     };
     state.meta.insert(
         name.to_owned(),
         Meta {
             etag: meta.etag.clone(),
             modified: meta.modified,
+            digest,
         },
     );
     Some(meta)
@@ -1085,11 +1123,11 @@ fn etag_matches(list: &str, etag: &str) -> bool {
         .any(|part| part.trim() == "*" || naked(part) == ours)
 }
 
-fn command(store: &Store, request: &Request) -> Response {
+fn command(store: &Store, request: &Request, config: &Config) -> Response {
     let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
         return Response::json(400, json!({ "error": "invalid json" }));
     };
-    Response::json(200, run_batch(store, &body))
+    Response::json(200, run_batch(store, &body, config.max_entries))
 }
 
 fn metrics(store: &Store) -> Value {
@@ -1145,6 +1183,7 @@ fn put(store: &Store, name: &str, request: &Request, config: &Config) -> Respons
         Meta {
             etag: format!("\"{:016x}\"", fnv(&value, tick)),
             modified: now_secs(),
+            digest: fnv(&value, 0),
         },
     );
     evict(&mut state, config.max_entries);
@@ -1312,9 +1351,9 @@ fn handle(
         return response;
     }
     let path = request.path.as_str();
-    if path == "/" || path == "/pipeline" {
+    if path == "/" || path == "/pipeline" || path == "/multi-exec" {
         return if request.method == "POST" {
-            command(store, request)
+            command(store, request, config)
         } else {
             method_not_allowed("POST")
         };
@@ -1486,4 +1525,10 @@ mod tests {
         assert!(!matches("user:1", "u?er:2"));
         assert!(!matches("user:1", "user:*2"));
     }
+}
+   }
+}
+  }
+}
+   }
 }
