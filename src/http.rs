@@ -496,6 +496,7 @@ async fn read_event_stream(
 ) {
     let mut stream = response.bytes_stream();
     let mut parser = EventStreamParser::default();
+    let mut pending: Vec<u8> = Vec::new();
     while let Some(chunk) = stream.next().await {
         if cancelled
             .as_ref()
@@ -506,7 +507,7 @@ async fn read_event_stream(
         let Ok(bytes) = chunk else {
             break;
         };
-        for message in parser.feed(&String::from_utf8_lossy(&bytes)) {
+        for message in feed_utf8_chunk(&mut parser, &mut pending, &bytes) {
             on_message(message);
         }
         if parser.buffered() > MAX_BUFFER_SIZE {
@@ -514,9 +515,55 @@ async fn read_event_stream(
             break;
         }
     }
+    if !pending.is_empty() {
+        let tail = String::from_utf8_lossy(&pending);
+        for message in parser.feed(&tail) {
+            on_message(message);
+        }
+        pending.clear();
+    }
     if let Some(message) = parser.finish() {
         on_message(message);
     }
+}
+
+/// Decodes a transport chunk while keeping a trailing incomplete UTF-8 sequence
+/// for the next chunk, so a split character never becomes replacement characters.
+fn feed_utf8_chunk(
+    parser: &mut EventStreamParser,
+    pending: &mut Vec<u8>,
+    bytes: &[u8],
+) -> Vec<String> {
+    pending.extend_from_slice(bytes);
+    let ready = utf8_ready_prefix(pending);
+    if ready == 0 {
+        return Vec::new();
+    }
+    let messages = parser.feed(&String::from_utf8_lossy(&pending[..ready]));
+    pending.drain(..ready);
+    messages
+}
+
+/// Length of the prefix that stops at a complete UTF-8 sequence boundary.
+fn utf8_ready_prefix(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    for back in 1..=3.min(len) {
+        let byte = bytes[len - back];
+        if byte < 0x80 {
+            return len;
+        }
+        if byte & 0xC0 != 0x80 {
+            let need = match byte {
+                0xC2..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF4 => 4,
+                // An invalid lead byte is decoded lossily right away.
+                _ => return len,
+            };
+            return if back < need { len - back } else { len };
+        }
+    }
+    len
 }
 
 /// Incremental parser for the event-stream framing shared by the protocol.
@@ -537,52 +584,61 @@ impl EventStreamParser {
     fn feed(&mut self, chunk: &str) -> Vec<String> {
         self.buffer.push_str(chunk);
         let mut messages = Vec::new();
-        while let Some(index) = self.buffer.find('\n') {
-            let mut line = self.buffer[..index].to_owned();
-            self.buffer.drain(..=index);
-            if let Some(stripped) = line.strip_suffix('\r') {
-                line = stripped.to_owned();
-            }
+        let mut start = 0;
+        while let Some(relative) = self.buffer[start..].find('\n') {
+            let end = start + relative;
+            let line_end = if self.buffer[start..end].ends_with('\r') {
+                end - 1
+            } else {
+                end
+            };
+            let line = &self.buffer[start..line_end];
             if line.is_empty() {
-                if let Some(message) = self.take() {
+                if let Some(message) = take_data(&mut self.data) {
                     messages.push(message);
                 }
-                continue;
+            } else {
+                push_field(&mut self.data, line);
             }
-            self.field(&line);
+            start = end + 1;
+        }
+        if start > 0 {
+            self.buffer.drain(..start);
         }
         messages
     }
 
-    fn field(&mut self, line: &str) {
-        if line.starts_with(':') {
-            return;
-        }
-        let (field, value) = match line.split_once(':') {
-            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
-            None => (line, ""),
-        };
-        if field == "data" {
-            if !self.data.is_empty() {
-                self.data.push('\n');
-            }
-            self.data.push_str(value);
-        }
-    }
-
-    fn take(&mut self) -> Option<String> {
-        if self.data.is_empty() {
-            return None;
-        }
-        Some(std::mem::take(&mut self.data))
-    }
-
     fn finish(&mut self) -> Option<String> {
-        if !self.buffer.is_empty() {
-            let line = std::mem::take(&mut self.buffer);
-            self.field(line.strip_suffix('\r').unwrap_or(&line));
+        let trailing = self.buffer.strip_suffix('\r').unwrap_or(&self.buffer);
+        if !trailing.is_empty() {
+            push_field(&mut self.data, trailing);
         }
-        self.take()
+        self.buffer.clear();
+        take_data(&mut self.data)
+    }
+}
+
+fn push_field(data: &mut String, line: &str) {
+    if line.starts_with(':') {
+        return;
+    }
+    let (field, value) = match line.split_once(':') {
+        Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+        None => (line, ""),
+    };
+    if field == "data" {
+        if !data.is_empty() {
+            data.push('\n');
+        }
+        data.push_str(value);
+    }
+}
+
+fn take_data(data: &mut String) -> Option<String> {
+    if data.is_empty() {
+        None
+    } else {
+        Some(std::mem::take(data))
     }
 }
 
@@ -637,7 +693,9 @@ impl Requester for HttpClient {
 
             match builder.send().await {
                 Ok(response) => {
-                    return self.handle_response(response, &req, is_event_stream).await;
+                    return self
+                        .handle_response(response, &req, &body_text, is_event_stream)
+                        .await;
                 }
                 Err(error) => {
                     if req
@@ -700,6 +758,7 @@ impl HttpClient {
         &self,
         response: reqwest::Response,
         req: &Request,
+        body_text: &str,
         is_event_stream: bool,
     ) -> Result<Response, WalsyError> {
         let status = response.status();
@@ -717,11 +776,7 @@ impl HttpClient {
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or(raw.as_str());
-            return Err(status_error(
-                status.as_u16(),
-                server_error,
-                &req.body.to_string(),
-            ));
+            return Err(status_error(status.as_u16(), server_error, body_text));
         }
 
         // A 304 still carries the sync token, so read-your-writes stays coherent.
@@ -988,6 +1043,51 @@ mod tests {
         let mut parser = EventStreamParser::default();
         assert!(parser.feed("data: tail").is_empty());
         assert_eq!(parser.finish(), Some("tail".to_owned()));
+        assert_eq!(parser.finish(), None);
+    }
+
+    #[test]
+    fn event_stream_compacts_consumed_bytes() {
+        let mut parser = EventStreamParser::default();
+        assert_eq!(parser.feed("data: a\n\ndata: b"), vec!["a".to_owned()]);
+        assert_eq!(parser.buffered(), "data: b".len());
+        assert_eq!(parser.feed("\n\n"), vec!["b".to_owned()]);
+        assert_eq!(parser.buffered(), 0);
+    }
+
+    #[test]
+    fn event_stream_accepts_crlf_framing() {
+        let mut parser = EventStreamParser::default();
+        assert!(parser.feed("data: one\r").is_empty());
+        assert_eq!(
+            parser.feed("\ndata: two\r\n\r\n"),
+            vec!["one\ntwo".to_owned()]
+        );
+    }
+
+    #[test]
+    fn utf8_ready_prefix_holds_an_incomplete_tail() {
+        assert_eq!(utf8_ready_prefix(b""), 0);
+        assert_eq!(utf8_ready_prefix(b"abc"), 3);
+        assert_eq!(utf8_ready_prefix(b"caf\xC3"), 3);
+        assert_eq!(utf8_ready_prefix(b"caf\xC3\xA9"), 5);
+        assert_eq!(utf8_ready_prefix(b"\xE2\x82"), 0);
+        assert_eq!(utf8_ready_prefix(b"\xE2\x82\xAC"), 3);
+        assert_eq!(utf8_ready_prefix(b"\xF0\x9F\x98"), 0);
+        assert_eq!(utf8_ready_prefix(b"\xF0\x9F\x98\x80"), 4);
+    }
+
+    #[test]
+    fn chunked_multibyte_text_is_not_cut_into_replacement_characters() {
+        let mut parser = EventStreamParser::default();
+        let mut pending = Vec::new();
+        let mut messages = Vec::new();
+        let chunks: [&[u8]; 4] = [b"data: ", b"\xE2", b"\x82", b"\xAC\n\n"];
+        for chunk in chunks {
+            messages.extend(feed_utf8_chunk(&mut parser, &mut pending, chunk));
+        }
+        assert!(pending.is_empty());
+        assert_eq!(messages, vec!["€".to_owned()]);
         assert_eq!(parser.finish(), None);
     }
 

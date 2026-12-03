@@ -5,8 +5,7 @@
 // answers one {"result": ...} per command. The REST face is `PUT/GET/HEAD/DELETE
 // /k/{key}` with ETag, Last-Modified, Cache-Control and conditional requests.
 // Connections are kept alive unless the client asks to close.
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
@@ -20,6 +19,7 @@ const DEFAULT_ADDR: &str = "127.0.0.1:8123";
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const MAX_KEY: usize = 512;
+const MAX_BATCH_COMMANDS: usize = 10_000;
 
 struct Entry {
     value: Value,
@@ -39,9 +39,6 @@ struct Metrics {
 struct Meta {
     etag: String,
     modified: u64,
-    // Content fingerprint; a mismatch means the value changed behind the meta
-    // cache (command face, nested write), so the validator must be rebuilt.
-    content: u64,
 }
 
 #[derive(Default)]
@@ -49,7 +46,6 @@ struct State {
     map: HashMap<String, Entry>,
     recency: HashMap<String, u64>,
     meta: HashMap<String, Meta>,
-    heap: BinaryHeap<Reverse<(u64, String)>>,
     tick: u64,
     metrics: Metrics,
 }
@@ -148,6 +144,23 @@ fn forget(state: &mut State, name: &str) {
     state.recency.remove(name);
 }
 
+// Keys written by a command, so the REST face can drop stale validators and
+// recency. Reads and no-op lookups are absent; expiry paths invalidate in place.
+fn mutation_keys(name: &str, args: &[Value]) -> Vec<String> {
+    match name {
+        "SET" | "SETNX" | "SETEX" | "GETSET" | "APPEND" | "INCR" | "DECR" | "INCRBY" | "DECRBY"
+        | "LPUSH" | "RPUSH" | "LPOP" | "RPOP" | "HSET" | "HMSET" | "HDEL" | "SADD" | "SREM"
+        | "ZADD" | "ZREM" => vec![key(args, 1)],
+        "MSET" => (1..args.len()).step_by(2).map(|i| key(args, i)).collect(),
+        "DEL" => args[1..]
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn string_of(entry: &Entry) -> Result<String, String> {
     match &entry.value {
         Value::String(text) => Ok(text.clone()),
@@ -223,7 +236,21 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
         .ok_or("ERR missing command")?
         .to_uppercase();
     let mut data = store.lock().unwrap();
-    let result = match name.as_str() {
+    let result = run_command(&mut data, &name, args);
+    // Every command-face write invalidates the cached validator and recency in
+    // the same critical section that mutates the map, then restamps recency so
+    // eviction still sees the key.
+    for touched in mutation_keys(&name, args) {
+        forget(&mut data, &touched);
+        if data.contains_key(&touched) {
+            touch(&mut data, &touched);
+        }
+    }
+    result
+}
+
+fn run_command(data: &mut State, name: &str, args: &[Value]) -> Result<Value, String> {
+    let result = match name {
         "PING" => {
             if arg(args, 1).is_null() {
                 json!("PONG")
@@ -289,13 +316,13 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
             );
             json!("OK")
         }
-        "GET" => read(&mut data, &key(args, 1))
+        "GET" => read(data, &key(args, 1))
             .map(|entry| string_of(entry))
             .transpose()?
             .map_or(Value::Null, |text| json!(text)),
         "GETSET" => {
             let name = key(args, 1);
-            let previous = read(&mut data, &name)
+            let previous = read(data, &name)
                 .map(|entry| string_of(entry))
                 .transpose()?
                 .map_or(Value::Null, |text| json!(text));
@@ -312,7 +339,7 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
             args[1..]
                 .iter()
                 .map(|item| {
-                    read(&mut data, item.as_str().unwrap_or(""))
+                    read(data, item.as_str().unwrap_or(""))
                         .map(|entry| string_of(entry))
                         .transpose()
                         .ok()
@@ -349,7 +376,7 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
             json!(length)
         }
         "STRLEN" => {
-            let text = read(&mut data, &key(args, 1))
+            let text = read(data, &key(args, 1))
                 .map(|entry| string_of(entry))
                 .transpose()?;
             json!(text.map_or(0, |text| text.len()))
@@ -361,14 +388,14 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
                 if data.remove(name).is_some() {
                     removed += 1;
                 }
-                forget(&mut data, name);
+                forget(data, name);
             }
             json!(removed)
         }
         "EXISTS" => {
             let found = args[1..]
                 .iter()
-                .filter(|item| read(&mut data, item.as_str().unwrap_or("")).is_some())
+                .filter(|item| read(data, item.as_str().unwrap_or("")).is_some())
                 .count();
             json!(found)
         }
@@ -386,7 +413,7 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
                 "INCRBY" => args.get(2).and_then(as_int).unwrap_or(0),
                 _ => -(args.get(2).and_then(as_int).unwrap_or(0)),
             };
-            let current = integer(read(&mut data, &name).map(|entry| &*entry)).unwrap_or(0);
+            let current = integer(read(data, &name).map(|entry| &*entry)).unwrap_or(0);
             let next = current + delta;
             data.insert(
                 name,
@@ -400,7 +427,7 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
         "EXPIRE" => {
             let name = key(args, 1);
             let seconds = args.get(2).and_then(as_uint).unwrap_or(0);
-            match read(&mut data, &name) {
+            match read(data, &name) {
                 Some(entry) => {
                     entry.expires = Some(Instant::now() + Duration::from_secs(seconds));
                     json!(1)
@@ -419,12 +446,12 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
                 },
                 _ => {
                     data.map.remove(&name);
-                    forget(&mut data, &name);
+                    forget(data, &name);
                     json!(-2)
                 }
             }
         }
-        "PERSIST" => match read(&mut data, &key(args, 1)) {
+        "PERSIST" => match read(data, &key(args, 1)) {
             Some(entry) => {
                 let had = entry.expires.is_some();
                 entry.expires = None;
@@ -433,7 +460,7 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
             None => json!(0),
         },
         "TYPE" => {
-            let kind = match read(&mut data, &key(args, 1)) {
+            let kind = match read(data, &key(args, 1)) {
                 None => "none",
                 Some(entry) => match &entry.value {
                     Value::String(_) => "string",
@@ -481,8 +508,7 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
         }
         "LPOP" | "RPOP" => {
             let key = key(args, 1);
-            let Some(list) = read(&mut data, &key).and_then(|entry| entry.value.as_array_mut())
-            else {
+            let Some(list) = read(data, &key).and_then(|entry| entry.value.as_array_mut()) else {
                 return Ok(Value::Null);
             };
             let popped = if name == "LPOP" {
@@ -495,11 +521,11 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
             }
             popped.unwrap_or(Value::Null)
         }
-        "LLEN" => json!(read(&mut data, &key(args, 1))
+        "LLEN" => json!(read(data, &key(args, 1))
             .and_then(|entry| entry.value.as_array().map(Vec::len))
             .unwrap_or(0)),
         "LINDEX" => {
-            let list = as_list(read(&mut data, &key(args, 1)))?;
+            let list = as_list(read(data, &key(args, 1)))?;
             let mut index = args.get(2).and_then(as_int).unwrap_or(0);
             if index < 0 {
                 index += list.len() as i64;
@@ -510,7 +536,7 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
         }
         "LRANGE" => {
             let key = key(args, 1);
-            let list = read(&mut data, &key)
+            let list = read(data, &key)
                 .and_then(|entry| entry.value.as_array().cloned())
                 .unwrap_or_default();
             let bounds = range_bounds(list.len(), arg(args, 2), arg(args, 3));
@@ -535,7 +561,7 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
             }
             json!(hash.len())
         }
-        "HGET" => as_hash(read(&mut data, &key(args, 1)))
+        "HGET" => as_hash(read(data, &key(args, 1)))
             .ok()
             .and_then(|hash| {
                 hash.get(args.get(2).and_then(Value::as_str).unwrap_or(""))
@@ -546,17 +572,16 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
             args[2..]
                 .iter()
                 .map(|field| {
-                    as_hash(read(&mut data, &key(args, 1)))
+                    as_hash(read(data, &key(args, 1)))
                         .ok()
                         .and_then(|hash| hash.get(field.as_str().unwrap_or("")).cloned())
                         .unwrap_or(Value::Null)
                 })
                 .collect(),
         ),
-        "HGETALL" => as_hash(read(&mut data, &key(args, 1)))
-            .map_or(Value::Object(Map::new()), |hash| {
-                Value::Object(hash.clone())
-            }),
+        "HGETALL" => as_hash(read(data, &key(args, 1))).map_or(Value::Object(Map::new()), |hash| {
+            Value::Object(hash.clone())
+        }),
         "HDEL" => {
             let fields: Vec<String> = args[2..]
                 .iter()
@@ -564,8 +589,7 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
                 .map(str::to_owned)
                 .collect();
             let key = key(args, 1);
-            let Some(hash) = read(&mut data, &key).and_then(|entry| entry.value.as_object_mut())
-            else {
+            let Some(hash) = read(data, &key).and_then(|entry| entry.value.as_object_mut()) else {
                 return Ok(json!(0));
             };
             let removed = fields
@@ -574,11 +598,11 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
                 .count();
             json!(removed)
         }
-        "HLEN" => json!(as_hash(read(&mut data, &key(args, 1))).map_or(0, |hash| hash.len())),
+        "HLEN" => json!(as_hash(read(data, &key(args, 1))).map_or(0, |hash| hash.len())),
         "HEXISTS" => {
             let field = args.get(2).and_then(Value::as_str).unwrap_or("").to_owned();
             let key = key(args, 1);
-            as_hash(read(&mut data, &key))
+            as_hash(read(data, &key))
                 .map_or(json!(0), |hash| json!(i64::from(hash.contains_key(&field))))
         }
         "SADD" => {
@@ -603,8 +627,7 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
                 .map(str::to_owned)
                 .collect();
             let key = key(args, 1);
-            let Some(set) = read(&mut data, &key).and_then(|entry| entry.value.as_array_mut())
-            else {
+            let Some(set) = read(data, &key).and_then(|entry| entry.value.as_array_mut()) else {
                 return Ok(json!(0));
             };
             let mut removed = 0;
@@ -620,14 +643,14 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
             });
             json!(removed)
         }
-        "SMEMBERS" => read(&mut data, &key(args, 1))
+        "SMEMBERS" => read(data, &key(args, 1))
             .and_then(|entry| entry.value.as_array().cloned())
             .map_or(Value::Array(vec![]), Value::Array),
-        "SCARD" => json!(as_set(read(&mut data, &key(args, 1))).map_or(0, |list| list.len())),
+        "SCARD" => json!(as_set(read(data, &key(args, 1))).map_or(0, |list| list.len())),
         "SISMEMBER" => {
             let member = arg(args, 2);
             let key = key(args, 1);
-            match read(&mut data, &key).and_then(|entry| entry.value.as_array()) {
+            match read(data, &key).and_then(|entry| entry.value.as_array()) {
                 Some(set) => json!(i64::from(set.contains(&member))),
                 None => json!(0),
             }
@@ -651,7 +674,7 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
             }
             json!(scores.len())
         }
-        "ZSCORE" => as_hash(read(&mut data, &key(args, 1)))
+        "ZSCORE" => as_hash(read(data, &key(args, 1)))
             .ok()
             .and_then(|scores| {
                 scores
@@ -666,7 +689,7 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
                 .map(str::to_owned)
                 .collect();
             let key = key(args, 1);
-            let Some(scores) = read(&mut data, &key).and_then(|entry| entry.value.as_object_mut())
+            let Some(scores) = read(data, &key).and_then(|entry| entry.value.as_object_mut())
             else {
                 return Ok(json!(0));
             };
@@ -676,10 +699,10 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
                 .count();
             json!(removed)
         }
-        "ZCARD" => json!(as_hash(read(&mut data, &key(args, 1))).map_or(0, |hash| hash.len())),
+        "ZCARD" => json!(as_hash(read(data, &key(args, 1))).map_or(0, |hash| hash.len())),
         "ZRANGE" => {
             let key = key(args, 1);
-            if read(&mut data, &key).is_none() {
+            if read(data, &key).is_none() {
                 return Ok(Value::Array(vec![]));
             }
             let with_scores = args.iter().any(|item| {
@@ -687,11 +710,11 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
                     .is_some_and(|text| text.eq_ignore_ascii_case("WITHSCORES"))
             });
             let bounds = range_bounds(
-                as_hash(read(&mut data, &key)).map_or(0, |hash| hash.len()),
+                as_hash(read(data, &key)).map_or(0, |hash| hash.len()),
                 arg(args, 2),
                 arg(args, 3),
             );
-            let scores = as_hash(read(&mut data, &key))?;
+            let scores = as_hash(read(data, &key))?;
             let mut ordered: Vec<(String, Value)> = scores
                 .iter()
                 .map(|(member, score)| (member.clone(), score.clone()))
@@ -1182,67 +1205,54 @@ fn touch(state: &mut State, name: &str) {
     state.tick += 1;
     let tick = state.tick;
     state.recency.insert(name.to_owned(), tick);
-    state.heap.push(Reverse((tick, name.to_owned())));
 }
 
 fn evict(state: &mut State, max_entries: usize) {
     if max_entries == 0 {
         return;
     }
-    // The heap keeps the least recently touched key on top; entries left behind
-    // by rewrites are skipped once their recency no longer matches.
+    // Recency holds at most one tick per live key, so memory stays bounded no
+    // matter how many hits arrive. The least recently touched key is scanned on
+    // demand; a missing recency (command-face write) falls back to any key.
     while state.map.len() > max_entries {
-        let Some(Reverse((tick, name))) = state.heap.pop() else {
-            let victim = state.map.keys().next().cloned().unwrap_or_default();
-            state.map.remove(&victim);
-            state.meta.remove(&victim);
-            state.recency.remove(&victim);
-            state.metrics.evictions += 1;
-            continue;
-        };
-        let stale_tick = state.recency.get(&name).is_some_and(|at| *at != tick);
-        if stale_tick || !state.map.contains_key(&name) {
-            continue;
-        }
-        state.map.remove(&name);
-        state.meta.remove(&name);
-        state.recency.remove(&name);
-        state.metrics.evictions += 1;
-    }
-    if state.heap.len() > state.map.len() * 4 + 64 {
-        state.heap = state
+        let victim = state
             .recency
             .iter()
-            .map(|(name, tick)| Reverse((*tick, name.clone())))
-            .collect();
+            .filter(|(name, _)| state.map.contains_key(name.as_str()))
+            .min_by_key(|(_, tick)| *tick)
+            .map(|(name, _)| name.clone())
+            .or_else(|| state.map.keys().next().cloned());
+        let Some(victim) = victim else {
+            break;
+        };
+        state.map.remove(&victim);
+        state.meta.remove(&victim);
+        state.recency.remove(&victim);
+        state.metrics.evictions += 1;
     }
 }
 
 fn meta_for(state: &mut State, name: &str) -> Option<Meta> {
-    let value = state.map.get(name)?.value.clone();
-    let content = fnv(&value, 0);
+    // Cache hit: no clone of the value and no rehash, just the stored metadata.
     if let Some(meta) = state.meta.get(name) {
-        if meta.content == content {
-            return Some(Meta {
-                etag: meta.etag.clone(),
-                modified: meta.modified,
-                content,
-            });
-        }
+        return Some(Meta {
+            etag: meta.etag.clone(),
+            modified: meta.modified,
+        });
     }
+    let content = fnv(&state.map.get(name)?.value, 0);
     let meta = Meta {
-        etag: format!("\"{:016x}\"", fnv(&value, state.tick)),
+        // Content-seeded only: identical bodies share a validator across reads.
+        etag: format!("\"{:016x}\"", content),
         // 0 means "unknown": the command face never recorded a write time, so
         // Last-Modified and Age must be omitted rather than fabricated (RFC 9110 8.8.2.1).
         modified: 0,
-        content,
     };
     state.meta.insert(
         name.to_owned(),
         Meta {
             etag: meta.etag.clone(),
             modified: meta.modified,
-            content,
         },
     );
     Some(meta)
@@ -1274,6 +1284,12 @@ fn command(store: &Store, request: &Request, config: &Config) -> Response {
     let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
         return Response::json(400, json!({ "error": "invalid json" }));
     };
+    // Reject an oversized batch up front, before any command runs.
+    if let Some(commands) = body.as_array() {
+        if commands.first().is_some_and(Value::is_array) && commands.len() > MAX_BATCH_COMMANDS {
+            return Response::json(400, json!({ "error": "ERR batch too large" }));
+        }
+    }
     let result = run_batch(store, &body);
     if config.max_entries > 0 {
         evict(&mut store.lock().unwrap(), config.max_entries);
@@ -1363,22 +1379,20 @@ fn put(store: &Store, name: &str, request: &Request, config: &Config) -> Respons
         }
     }
     let expires = ttl_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
-    state.tick += 1;
-    let tick = state.tick;
-    let etag = format!("\"{:016x}\"", fnv(&value, tick));
+    // Content-seeded only: the same body always yields the same validator, so
+    // If-None-Match revalidation stays correct across writes and reads.
     let content = fnv(&value, 0);
+    let etag = format!("\"{:016x}\"", content);
     let modified = now_secs();
     state.map.insert(name.to_owned(), Entry { value, expires });
-    state.recency.insert(name.to_owned(), tick);
-    state.heap.push(Reverse((tick, name.to_owned())));
     state.meta.insert(
         name.to_owned(),
         Meta {
             etag: etag.clone(),
             modified,
-            content,
         },
     );
+    touch(&mut state, name);
     evict(&mut state, config.max_entries);
     drop(state);
     let max_age = ttl_ms.map_or(0, |ms| ms.div_ceil(1000));

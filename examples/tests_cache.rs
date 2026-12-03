@@ -107,6 +107,48 @@ async fn etag_stays_stable_across_reads() {
     assert_eq!(header(&second, "X-Cache"), Some("HIT"));
 }
 
+#[tokio::test]
+async fn identical_put_bodies_share_the_same_validator() {
+    // The validator is content-seeded only; rewriting the same bytes must not
+    // mint a new tag, or If-None-Match would answer 200 instead of 304.
+    let fixture = Fixture::plain().await;
+    let body = value_body(json!({"a": 1}), None);
+    let mut tags = Vec::new();
+    for _ in 0..3 {
+        let raw = fixture.put("/k/same", &body).await;
+        tags.push(header(&raw, "ETag").unwrap().to_owned());
+    }
+    assert_eq!(tags[0], tags[1], "tags={tags:?}");
+    assert_eq!(tags[1], tags[2], "tags={tags:?}");
+    let cached = fixture
+        .send(&request(
+            "GET",
+            "/k/same",
+            &[("If-None-Match", &tags[2])],
+            "",
+        ))
+        .await;
+    assert_eq!(status(&cached), 304, "raw={cached}");
+}
+
+#[test]
+fn repeated_hits_do_not_grow_recency() {
+    // Recency is keyed by name, so a busy key cannot inflate the LRU bookkeeping
+    // the way an append-per-hit structure would.
+    let mut state = State::default();
+    state.map.insert(
+        "k".to_owned(),
+        Entry {
+            value: json!(1),
+            expires: None,
+        },
+    );
+    for _ in 0..1_000 {
+        touch(&mut state, "k");
+    }
+    assert_eq!(state.recency.len(), 1);
+}
+
 // ---------------------------------------------------------------------------
 // Conditional requests
 // ---------------------------------------------------------------------------
@@ -948,4 +990,30 @@ async fn max_stale_compares_subsecond_age() {
         ))
         .await;
     assert_eq!(status(&stale), 404, "raw={stale}");
+}
+
+#[tokio::test]
+async fn command_batch_cap_is_enforced_at_the_boundary() {
+    let fixture = Fixture::plain().await;
+    let at_cap = Value::Array((0..MAX_BATCH_COMMANDS).map(|_| json!(["PING"])).collect());
+    let raw = fixture
+        .send(&request("POST", "/", &[], &at_cap.to_string()))
+        .await;
+    assert_eq!(status(&raw), 200, "raw={raw}");
+    assert_eq!(
+        json_body(&raw)["result"].as_array().map(Vec::len),
+        Some(MAX_BATCH_COMMANDS),
+        "batch at the cap must all run"
+    );
+
+    let over_cap = Value::Array(
+        (0..MAX_BATCH_COMMANDS + 1)
+            .map(|_| json!(["PING"]))
+            .collect(),
+    );
+    let raw = fixture
+        .send(&request("POST", "/", &[], &over_cap.to_string()))
+        .await;
+    assert_eq!(status(&raw), 400, "raw={raw}");
+    assert_eq!(json_body(&raw), json!({"error": "ERR batch too large"}));
 }
