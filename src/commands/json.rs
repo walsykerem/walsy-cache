@@ -66,7 +66,10 @@ fn json_arrinsert_args(key: Value, path: Value, index: i64, values: Vec<Value>) 
 }
 
 fn json_arrlen_args(key: Value, path: Option<Value>) -> Vec<Value> {
-    key_and_path("JSON.ARRLEN", key, Some(path.unwrap_or_else(|| json!("$"))))
+    let path = path
+        .filter(|path| !path.is_null())
+        .unwrap_or_else(|| json!("$"));
+    key_and_path("JSON.ARRLEN", key, Some(path))
 }
 
 fn json_arrpop_args(key: Value, path: Option<Value>, index: Option<i64>) -> Vec<Value> {

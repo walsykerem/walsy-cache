@@ -179,9 +179,10 @@ impl Cmd {
 /// numbers and booleans are sent as-is, everything else as JSON text (`null`
 /// included, matching the reference client).
 pub fn serialize(value: Value) -> Value {
-    match value {
+    let value = crate::util::normalize_numbers(value);
+    match &value {
         Value::String(_) | Value::Number(_) | Value::Bool(_) => value,
-        other => Value::String(other.to_string()),
+        _ => Value::String(value.to_string()),
     }
 }
 

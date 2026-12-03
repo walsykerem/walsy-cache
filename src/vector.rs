@@ -32,7 +32,7 @@ impl VectorCreateOptions {
 /// A vector payload: components sent as `VALUES`, or a base64 FP32 payload.
 #[derive(Debug, Clone)]
 pub enum VectorInput {
-    Values(Vec<f32>),
+    Values(Vec<f64>),
     Base64(String),
 }
 
@@ -60,14 +60,14 @@ impl VectorInput {
     }
 }
 
-impl From<Vec<f32>> for VectorInput {
-    fn from(values: Vec<f32>) -> Self {
+impl From<Vec<f64>> for VectorInput {
+    fn from(values: Vec<f64>) -> Self {
         Self::Values(values)
     }
 }
 
-impl<const N: usize> From<[f32; N]> for VectorInput {
-    fn from(values: [f32; N]) -> Self {
+impl<const N: usize> From<[f64; N]> for VectorInput {
+    fn from(values: [f64; N]) -> Self {
         Self::Values(values.to_vec())
     }
 }
@@ -140,7 +140,7 @@ fn deserialize_info(result: Value) -> Value {
     let fields = match result {
         Value::Array(_) => kv_array_to_object(result),
         Value::Object(map) => Value::Object(map),
-        _ => return Value::Null,
+        _ => Map::new().into(),
     };
     let Value::Object(fields) = fields else {
         return Value::Null;
@@ -151,7 +151,7 @@ fn deserialize_info(result: Value) -> Value {
         .unwrap_or(Value::Null);
     let metric = match fields.get("metric") {
         Some(value) => Value::String(to_js_string(value).to_uppercase()),
-        None => Value::Null,
+        None => json!("UNDEFINED"),
     };
     let mut object = Map::new();
     object.insert("dimension".into(), dimension);

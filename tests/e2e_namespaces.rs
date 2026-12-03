@@ -337,9 +337,9 @@ async fn vector_upsert_and_query_bodies() {
     let vectors = client.vector();
     let index = vectors.index("vectors");
 
-    let added = index.add("a", [1.0f32, 0.5]).await.unwrap();
+    let added = index.add("a", [1.0, 0.5]).await.unwrap();
     let nearest = index
-        .query([1.0f32, 0.0], 2, Some("fast".to_owned()))
+        .query([1.0, 0.0], 2, Some("fast".to_owned()))
         .await
         .unwrap();
     let stored = index.get("a").await.unwrap();
@@ -347,7 +347,7 @@ async fn vector_upsert_and_query_bodies() {
     assert_eq!(added, json!(1));
     assert_eq!(
         server.body(0),
-        json!(["VECTOR.ADD", "vectors", "a", "VALUES", 2, 1.0, 0.5])
+        json!(["VECTOR.ADD", "vectors", "a", "VALUES", 2, 1, 0.5])
     );
     assert_eq!(
         server.body(1),
@@ -360,8 +360,8 @@ async fn vector_upsert_and_query_bodies() {
             "FAST",
             "VALUES",
             2,
-            1.0,
-            0.0
+            1,
+            0
         ])
     );
     assert_eq!(server.body(2), json!(["VECTOR.GET", "vectors", "a"]));

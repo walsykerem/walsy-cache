@@ -126,7 +126,7 @@ fn deserialize_function_stats(result: Value) -> Value {
 
 fn function_list_args(library_name: Option<Value>, with_code: bool) -> Vec<Value> {
     let mut args = vec![json!("FUNCTION"), json!("LIST")];
-    if let Some(name) = library_name {
+    if let Some(name) = library_name.filter(|name| !name.is_null() && name.as_str() != Some("")) {
         args.push(json!("LIBRARYNAME"));
         args.push(name);
     }

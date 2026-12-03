@@ -51,7 +51,7 @@ fn parse_recursive(value: &Value) -> Value {
 
 /// Deserializes a result the same way for every command by default.
 pub fn parse_response(result: Value) -> Value {
-    parse_recursive(&result)
+    normalize_numbers(parse_recursive(&result))
 }
 
 /// Keeps the scan cursor as a string and parses the remaining entries.
@@ -124,7 +124,7 @@ pub fn parse_js_json(value: Value) -> Value {
 }
 
 /// Integral doubles print without a decimal part in the source client.
-fn normalize_numbers(value: Value) -> Value {
+pub(crate) fn normalize_numbers(value: Value) -> Value {
     match value {
         Value::Number(number) => number
             .as_f64()

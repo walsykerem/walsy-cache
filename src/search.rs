@@ -654,26 +654,19 @@ fn deserialize_schema(value: &Value) -> Value {
     Value::Object(schema)
 }
 
-/// Matches the source client's `Number.parseInt(value, 10)`, which reads a
-/// leading integer and treats a `0x` prefix as hexadecimal.
+/// Matches `Number.parseInt(value, 10)`: base ten, so a `0x` prefix stops at `0`.
 fn js_parse_int(text: &str) -> Option<i64> {
     let text = text.trim_start();
     let (sign, rest) = match text.strip_prefix('-') {
         Some(rest) => (-1i64, rest),
         None => (1, text.strip_prefix('+').unwrap_or(text)),
     };
-    let (radix, digits_src) = match rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
-        Some(rest) => (16u32, rest),
-        None => (10, rest),
-    };
-    let digits: String = digits_src
-        .chars()
-        .take_while(|value| value.is_digit(radix))
-        .collect();
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     if digits.is_empty() {
         return None;
     }
-    i64::from_str_radix(&digits, radix)
+    digits
+        .parse::<i64>()
         .ok()
         .map(|value| value.saturating_mul(sign))
 }
@@ -819,7 +812,7 @@ mod tests {
     fn count_strings_follow_parse_int() {
         assert_eq!(parse_count_response(json!("12")), json!(12));
         assert_eq!(parse_count_response(json!("1e3")), json!(1));
-        assert_eq!(parse_count_response(json!("0x10")), json!(16));
+        assert_eq!(parse_count_response(json!("0x10")), json!(0));
         assert_eq!(parse_count_response(json!(" 7abc")), json!(7));
         assert_eq!(parse_count_response(json!("-3.9")), json!(-3));
         assert_eq!(parse_count_response(json!("junk")), Value::Null);
