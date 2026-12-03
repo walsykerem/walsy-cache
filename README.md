@@ -34,7 +34,6 @@ let value = client.get("key").await?;
 - The `TYPE` command is exposed as `type_` since `type` is a reserved word.
 - Automatic retries with exponential backoff, `ReadYourWrites` sync tokens,
   base64 response decoding and opt-in telemetry headers.
-- The `TYPE` command is exposed as `type_` because `type` is a reserved word.
 
 ## Custom transport
 

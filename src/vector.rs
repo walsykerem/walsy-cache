@@ -137,6 +137,9 @@ fn deserialize_values(result: Value) -> Value {
 }
 
 fn deserialize_info(result: Value) -> Value {
+    if result.is_null() {
+        return Value::Null;
+    }
     let fields = match result {
         Value::Array(_) => kv_array_to_object(result),
         Value::Object(map) => Value::Object(map),
@@ -370,6 +373,11 @@ mod tests {
             deserialize_info(json!(["dimension", "3", "metric", "cosine"])),
             json!({"dimension": 3, "metric": "COSINE"})
         );
+    }
+
+    #[test]
+    fn info_reply_for_missing_index_is_null() {
+        assert_eq!(deserialize_info(Value::Null), Value::Null);
     }
 
     #[test]
