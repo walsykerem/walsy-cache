@@ -1461,6 +1461,26 @@ async fn main() -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+#[path = "harness.rs"]
+mod harness;
+
+#[cfg(test)]
+#[path = "tests_cache.rs"]
+mod tests_cache;
+
+#[cfg(test)]
+#[path = "tests_wire.rs"]
+mod tests_wire;
+
+#[cfg(test)]
+#[path = "tests_ops.rs"]
+mod tests_ops;
+
+#[cfg(test)]
+#[path = "tests_concurrency.rs"]
+mod tests_concurrency;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
