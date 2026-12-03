@@ -562,18 +562,127 @@ async fn oversized_declared_body_is_rejected_quickly() {
 }
 
 #[tokio::test]
-async fn chunked_request_does_not_hang() {
+async fn chunked_put_body_is_decoded() {
     let fixture = Fixture::plain().await;
-    let raw = "POST / HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
-    let response = tokio::time::timeout(Duration::from_secs(10), fixture.send(raw))
+    let body = r#"{"value":"chunked"}"#;
+    // Split mid-token, use a case-varied coding with extra whitespace, an
+    // uppercase chunk size, a chunk extension and a trailer field.
+    let split = 6;
+    let raw = format!(
+        "PUT /k/chunked HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding:  Chunked\r\nConnection: close\r\n\r\n{:X};ext=1\r\n{}\r\n{:x}\r\n{}\r\n0\r\nX-Trailer: ignored\r\n\r\n",
+        split,
+        &body[..split],
+        body.len() - split,
+        &body[split..]
+    );
+    let response = tokio::time::timeout(Duration::from_secs(10), fixture.send(&raw))
         .await
-        .expect("chunked request must not hang");
-    assert_eq!(status(&response), 400, "raw={response}");
+        .expect("chunked PUT must not hang");
+    assert_eq!(status(&response), 201, "raw={response}");
+    assert_eq!(json_body(&response), json!({ "ok": true }));
+}
+
+#[tokio::test]
+async fn chunked_put_is_visible_to_get() {
+    let fixture = Fixture::plain().await;
+    let body = r#"{"value":"abc"}"#;
+    let raw = format!(
+        "PUT /k/chunked-get HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        body.len(),
+        body
+    );
+    let put = fixture.send(&raw).await;
+    assert_eq!(status(&put), 201, "raw={put}");
+    let get = fixture.get("/k/chunked-get").await;
+    assert_eq!(status(&get), 200, "raw={get}");
+    assert_eq!(json_body(&get), json!("abc"));
+}
+
+#[tokio::test]
+async fn oversized_chunked_body_is_413() {
+    let fixture = Fixture::plain().await;
+    let raw = format!(
+        "PUT /k/huge HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+        MAX_BODY + 1
+    );
+    let response = tokio::time::timeout(Duration::from_secs(10), fixture.send(&raw))
+        .await
+        .expect("oversized chunked body must not hang");
+    assert_eq!(status(&response), 413, "raw={response}");
     assert_eq!(
         json_body(&response),
-        json!({ "error": "bad request" }),
-        "raw={response}"
+        json!({ "error": "payload too large" })
     );
+    assert_eq!(header(&response, "Connection"), Some("close"));
+}
+
+#[tokio::test]
+async fn malformed_chunked_body_is_400() {
+    let fixture = Fixture::plain().await;
+    for raw in [
+        // Not hex.
+        "PUT /k/bad HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nzz\r\nab\r\n0\r\n\r\n",
+        // Chunk data not followed by CRLF.
+        "PUT /k/bad HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nabXX\r\n0\r\n\r\n",
+    ] {
+        let response = tokio::time::timeout(Duration::from_secs(10), fixture.send(raw))
+            .await
+            .expect("malformed chunked body must not hang");
+        assert_eq!(status(&response), 400, "raw={response}");
+        assert_eq!(json_body(&response), json!({ "error": "bad request" }));
+        assert_eq!(header(&response, "Connection"), Some("close"));
+    }
+}
+
+#[tokio::test]
+async fn chunked_premature_eof_is_400() {
+    let fixture = Fixture::plain().await;
+    let raw = "PUT /k/x HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab";
+    let mut stream = connect(&fixture).await;
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut out))
+        .await
+        .expect("premature EOF must answer, not hang")
+        .unwrap();
+    let response = String::from_utf8_lossy(&out).into_owned();
+    assert_eq!(status(&response), 400, "raw={response}");
+    assert_eq!(json_body(&response), json!({ "error": "bad request" }));
+    assert_eq!(header(&response, "Cache-Control"), Some("no-store"));
+}
+
+#[tokio::test]
+async fn transfer_encoding_with_content_length_is_400() {
+    let fixture = Fixture::plain().await;
+    let raw = "PUT /k/x HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    let response = fixture.send(raw).await;
+    assert_eq!(status(&response), 400, "raw={response}");
+    assert_eq!(json_body(&response), json!({ "error": "bad request" }));
+    assert_eq!(header(&response, "Connection"), Some("close"));
+}
+
+#[tokio::test]
+async fn chunked_put_then_get_on_keep_alive() {
+    let fixture = Fixture::plain().await;
+    let body = r#"{"value":"persist"}"#;
+    let put = format!(
+        "PUT /k/chunked-ka HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        body.len(),
+        body
+    );
+    let get = "GET /k/chunked-ka HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n";
+    let mut stream = connect(&fixture).await;
+    stream
+        .write_all(format!("{put}{get}").as_bytes())
+        .await
+        .unwrap();
+    let mut buffer = Vec::new();
+    let put = read_response(&mut stream, &mut buffer).await;
+    assert_eq!(status(&put), 201, "raw={put}");
+    let get = read_response(&mut stream, &mut buffer).await;
+    assert_eq!(status(&get), 200, "raw={get}");
+    assert_eq!(json_body(&get), json!("persist"));
 }
 
 #[tokio::test]

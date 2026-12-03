@@ -1730,6 +1730,90 @@ async fn reject(stream: &mut TcpStream, response: &Response) {
     let _ = stream.write_all(&response).await;
 }
 
+enum Chunked {
+    Done { consumed: usize, body: Vec<u8> },
+    NeedMore,
+    TooLarge,
+    Bad,
+}
+
+// RFC 9112 7.1: decode a chunked body that starts at `buffer`. Returns how many
+// bytes it consumed so any pipelined request stays in the buffer. Trailers are
+// parsed only to find the final empty line and are not forwarded.
+// shortcut: each read re-decodes from the start, quadratic on an 8 MB upload; upgrade to incremental state if big chunked bodies matter.
+fn decode_chunked(buffer: &[u8]) -> Chunked {
+    let mut pos = 0;
+    let mut body = Vec::new();
+    loop {
+        let Some(line_end) = find(&buffer[pos..], b"\r\n") else {
+            return if buffer.len() - pos > MAX_HEAD {
+                Chunked::Bad
+            } else {
+                Chunked::NeedMore
+            };
+        };
+        let line = &buffer[pos..pos + line_end];
+        let size_part = line
+            .iter()
+            .position(|&byte| byte == b';')
+            .map_or(line, |index| &line[..index]);
+        let size = match parse_chunk_size(size_part) {
+            Some(size) => size,
+            None => return Chunked::Bad,
+        };
+        pos += line_end + 2;
+        if size == 0 {
+            // Trailer section: fields until an empty line, ignored.
+            loop {
+                let Some(trailer_end) = find(&buffer[pos..], b"\r\n") else {
+                    return if buffer.len() - pos > MAX_HEAD {
+                        Chunked::Bad
+                    } else {
+                        Chunked::NeedMore
+                    };
+                };
+                pos += trailer_end + 2;
+                if trailer_end == 0 {
+                    return Chunked::Done {
+                        consumed: pos,
+                        body,
+                    };
+                }
+            }
+        }
+        if body.len().saturating_add(size) > MAX_BODY {
+            return Chunked::TooLarge;
+        }
+        let end = pos + size;
+        if buffer.len() < end + 2 {
+            return Chunked::NeedMore;
+        }
+        body.extend_from_slice(&buffer[pos..end]);
+        pos = end;
+        if &buffer[pos..pos + 2] != b"\r\n" {
+            return Chunked::Bad;
+        }
+        pos += 2;
+    }
+}
+
+fn parse_chunk_size(digits: &[u8]) -> Option<usize> {
+    if digits.is_empty() {
+        return None;
+    }
+    let mut size: usize = 0;
+    for &byte in digits {
+        let digit = match byte {
+            b'0'..=b'9' => usize::from(byte - b'0'),
+            b'a'..=b'f' => usize::from(byte - b'a') + 10,
+            b'A'..=b'F' => usize::from(byte - b'A') + 10,
+            _ => return None,
+        };
+        size = size.checked_mul(16)?.checked_add(digit)?;
+    }
+    Some(size)
+}
+
 async fn serve(mut stream: TcpStream, store: Store, config: Arc<Config>, limiter: Limiter) {
     let peer = stream.peer_addr().ok();
     let mut buffer: Vec<u8> = Vec::new();
@@ -1758,7 +1842,8 @@ async fn serve(mut stream: TcpStream, store: Store, config: Arc<Config>, limiter
         let mut declared = 0usize;
         let mut invalid = false;
         let mut too_large = false;
-        let mut chunked = false;
+        let mut transfer: Vec<String> = Vec::new();
+        let mut has_transfer = false;
         for line in head.split('\n').skip(1) {
             // RFC 9112 5.2: obs-fold is rejected instead of folded into a field.
             if line.starts_with(' ') || line.starts_with('\t') {
@@ -1770,8 +1855,14 @@ async fn serve(mut stream: TcpStream, store: Store, config: Arc<Config>, limiter
                 continue;
             };
             let name = name.trim();
-            if name.eq_ignore_ascii_case("transfer-encoding") && !value.trim().is_empty() {
-                chunked = true;
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                has_transfer = true;
+                // RFC 9112 6.1: Transfer-Encoding is a comma-separated token list.
+                transfer.extend(
+                    value
+                        .split(',')
+                        .map(|token| token.trim().to_ascii_lowercase()),
+                );
             }
             if name.eq_ignore_ascii_case("content-length") {
                 declared += 1;
@@ -1782,9 +1873,11 @@ async fn serve(mut stream: TcpStream, store: Store, config: Arc<Config>, limiter
                 }
             }
         }
-        // A chunked body, repeated or malformed length, or a field without a colon
-        // leaves the framing ambiguous, so the connection is closed instead of guessed.
-        if chunked || declared > 1 || invalid {
+        // RFC 9112 6.3: Transfer-Encoding beside Content-Length is ambiguous, and
+        // only a lone `chunked` coding is understood; every other framing is
+        // rejected with the connection closed instead of guessed.
+        let chunked = has_transfer && transfer.len() == 1 && transfer[0] == "chunked";
+        if invalid || declared > 1 || (has_transfer && (declared > 0 || !chunked)) {
             let mut response = Response::json(400, json!({ "error": "bad request" }));
             response.header("Cache-Control", "no-store");
             return reject(&mut stream, &response).await;
@@ -1815,13 +1908,53 @@ async fn serve(mut stream: TcpStream, store: Store, config: Arc<Config>, limiter
             return reject(&mut stream, &response).await;
         }
         let body_start = head_end + terminator;
-        while buffer.len() < body_start + length {
-            if !read_into(&mut stream, &mut buffer, Duration::from_secs(30)).await {
-                return;
+        let body = if chunked {
+            loop {
+                match decode_chunked(&buffer[body_start..]) {
+                    Chunked::Done { consumed, body } => {
+                        buffer.drain(..body_start + consumed);
+                        break body;
+                    }
+                    Chunked::NeedMore => {
+                        // Nothing valid can grow past the cap plus one head's worth
+                        // of framing; stop buffering instead of trusting the peer.
+                        if buffer.len() - body_start > MAX_BODY + MAX_HEAD {
+                            let mut response =
+                                Response::json(400, json!({ "error": "bad request" }));
+                            response.header("Cache-Control", "no-store");
+                            return reject(&mut stream, &response).await;
+                        }
+                        if !read_into(&mut stream, &mut buffer, Duration::from_secs(30)).await {
+                            // Premature EOF is a framing error, not a silent drop.
+                            let mut response =
+                                Response::json(400, json!({ "error": "bad request" }));
+                            response.header("Cache-Control", "no-store");
+                            return reject(&mut stream, &response).await;
+                        }
+                    }
+                    Chunked::TooLarge => {
+                        let mut response =
+                            Response::json(413, json!({ "error": "payload too large" }));
+                        response.header("Cache-Control", "no-store");
+                        return reject(&mut stream, &response).await;
+                    }
+                    Chunked::Bad => {
+                        let mut response = Response::json(400, json!({ "error": "bad request" }));
+                        response.header("Cache-Control", "no-store");
+                        return reject(&mut stream, &response).await;
+                    }
+                }
             }
-        }
-        let body = buffer[body_start..body_start + length].to_vec();
-        buffer.drain(..body_start + length);
+        } else {
+            while buffer.len() < body_start + length {
+                if !read_into(&mut stream, &mut buffer, Duration::from_secs(30)).await {
+                    return;
+                }
+            }
+            let body = buffer[body_start..body_start + length].to_vec();
+            buffer.drain(..body_start + length);
+            body
+        };
         let Some(request) = parse_request(&head, body) else {
             let mut response = Response::json(400, json!({ "error": "bad request" }));
             response.header("Cache-Control", "no-store");
