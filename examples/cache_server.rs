@@ -1062,7 +1062,7 @@ fn parse_request(head: &str, body: Vec<u8>) -> Option<Request> {
             return None;
         }
         let (name, value) = line.split_once(':')?;
-        let name = name.trim();
+        // RFC 9112 5.1: whitespace between field name and colon must be rejected.
         if name.is_empty() || name.bytes().any(|byte| byte.is_ascii_whitespace()) {
             return None;
         }
@@ -1854,7 +1854,11 @@ async fn serve(mut stream: TcpStream, store: Store, config: Arc<Config>, limiter
                 invalid = true;
                 continue;
             };
-            let name = name.trim();
+            // RFC 9112 5.1: whitespace between field name and colon must be rejected.
+            if name.is_empty() || name.bytes().any(|byte| byte.is_ascii_whitespace()) {
+                invalid = true;
+                continue;
+            }
             if name.eq_ignore_ascii_case("transfer-encoding") {
                 has_transfer = true;
                 // RFC 9112 6.1: Transfer-Encoding is a comma-separated token list.
