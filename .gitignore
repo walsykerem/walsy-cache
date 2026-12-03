@@ -1,4 +1,2 @@
 /target
 .DS_Store
-bench/results
-__pycache__/

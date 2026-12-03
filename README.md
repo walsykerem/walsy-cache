@@ -38,7 +38,7 @@ let value = client.get("key").await?;
 ## Custom transport
 
 Implement `Requester` to route requests through your own HTTP stack, then hand
-it to `Walsy::new`. `tests/transport.rs` shows a mock implementation.
+it to `Walsy::new`.
 
 ## Options
 
