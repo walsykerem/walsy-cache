@@ -206,12 +206,13 @@ impl AutoPipeline {
             )
         };
 
-        // Writes go first so a read issued after a write in the same tick sees it.
-        for jobs in [write_jobs, read_jobs] {
+        let client = self.client.clone();
+        let options = self.options;
+        let run = |client: Arc<dyn Requester>, jobs: Vec<Job>| async move {
             if jobs.is_empty() {
-                continue;
+                return;
             }
-            let mut pipeline = Pipeline::new(self.client.clone(), self.options, false);
+            let mut pipeline = Pipeline::new(client, options, false);
             for job in &jobs {
                 pipeline.push(job.command.clone());
             }
@@ -223,6 +224,74 @@ impl AutoPipeline {
                 });
                 let _ = job.respond.send(result);
             }
+        };
+
+        // The source dispatches both pipelines in the same tick.
+        tokio::join!(
+            run(client.clone(), write_jobs),
+            run(client.clone(), read_jobs)
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use serde_json::{json, Value};
+    use tokio::sync::Barrier;
+
+    use crate::http::Response;
+
+    struct BarrierRequester {
+        barrier: Arc<Barrier>,
+        bodies: Arc<StdMutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Requester for BarrierRequester {
+        async fn request(&self, req: Request) -> Result<Response, WalsyError> {
+            self.bodies.lock().unwrap().push(req.body.to_string());
+            // Only concurrency lets both pipelines reach this barrier.
+            self.barrier.wait().await;
+            let count = req.body.as_array().map(Vec::len).unwrap_or(0);
+            Ok(Response {
+                result: Some(Value::Array(
+                    (0..count).map(|_| json!({ "result": "OK" })).collect(),
+                )),
+                error: None,
+            })
         }
+    }
+
+    #[tokio::test]
+    async fn flush_runs_read_and_write_pipelines_concurrently() {
+        let barrier = Arc::new(Barrier::new(2));
+        let bodies = Arc::new(StdMutex::new(Vec::new()));
+        let requester: Arc<dyn Requester> = Arc::new(BarrierRequester {
+            barrier: barrier.clone(),
+            bodies: bodies.clone(),
+        });
+        let options = WalsyOptions::default();
+        let auto = Arc::new(AutoPipeline::new(requester, options));
+
+        let write = Cmd::new(
+            vec![json!("SET"), json!("k"), json!("v")],
+            options.exec_options(),
+        );
+        let read = Cmd::new(vec![json!("GET"), json!("k")], options.exec_options());
+
+        let (written, read) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(auto.send(write, false), auto.send(read, true))
+        })
+        .await
+        .expect("read and write pipelines must run concurrently");
+
+        assert_eq!(written.unwrap(), json!("OK"));
+        assert_eq!(read.unwrap(), json!("OK"));
+        assert_eq!(bodies.lock().unwrap().len(), 2);
     }
 }

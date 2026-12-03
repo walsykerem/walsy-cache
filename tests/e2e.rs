@@ -210,6 +210,7 @@ fn http_client(server: &Server, retry: RetryConfig, encoding: ResponseEncoding) 
         response_encoding: encoding,
         read_your_writes: false,
         keep_alive: false,
+        timeout: None,
     })
     .unwrap();
     Walsy::new(Arc::new(client), unbatched())

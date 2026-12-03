@@ -197,6 +197,7 @@ pub struct HttpClientConfig {
     pub response_encoding: ResponseEncoding,
     pub read_your_writes: bool,
     pub keep_alive: bool,
+    pub timeout: Option<Duration>,
 }
 
 impl Default for HttpClientConfig {
@@ -208,6 +209,7 @@ impl Default for HttpClientConfig {
             response_encoding: ResponseEncoding::Plain,
             read_your_writes: true,
             keep_alive: true,
+            timeout: None,
         }
     }
 }
@@ -275,14 +277,18 @@ impl HttpClient {
                 RetryConfig::Custom { retries, backoff } => (retries, backoff),
             };
 
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .pool_idle_timeout(if config.keep_alive {
                 Some(Duration::from_secs(90))
             } else {
                 // `None` would keep connections forever; 0 disables reuse.
                 None
             })
-            .pool_max_idle_per_host(if config.keep_alive { 8 } else { 0 })
+            .pool_max_idle_per_host(if config.keep_alive { 8 } else { 0 });
+        if let Some(timeout) = config.timeout {
+            builder = builder.timeout(timeout);
+        }
+        let client = builder
             .build()
             .map_err(|error| WalsyError::message(error.to_string()))?;
 

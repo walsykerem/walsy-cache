@@ -53,7 +53,9 @@ pub struct Walsy {
 
 impl Walsy {
     pub fn new(client: Arc<dyn Requester>, options: WalsyOptions) -> Self {
-        client.set_read_your_writes(options.read_your_writes.unwrap_or(true));
+        if let Some(read_your_writes) = options.read_your_writes {
+            client.set_read_your_writes(read_your_writes);
+        }
         let middleware = MiddlewareHook::default();
         let client: Arc<dyn Requester> =
             Arc::new(MiddlewareClient::new(client, middleware.clone()));
@@ -302,6 +304,59 @@ mod tests {
                 error: None,
             })
         }
+    }
+
+    struct ReadYourWritesRequester {
+        enabled: Arc<std::sync::atomic::AtomicBool>,
+        sets: Arc<Mutex<Vec<bool>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Requester for ReadYourWritesRequester {
+        async fn request(&self, _req: Request) -> Result<Response, crate::error::WalsyError> {
+            Ok(Response {
+                result: Some(Value::String("OK".into())),
+                error: None,
+            })
+        }
+
+        fn set_read_your_writes(&self, enabled: bool) {
+            self.sets.lock().unwrap().push(enabled);
+            self.enabled
+                .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn new_only_overrides_read_your_writes_when_explicit() {
+        let enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sets = Arc::new(Mutex::new(Vec::new()));
+        let requester = Arc::new(ReadYourWritesRequester {
+            enabled: enabled.clone(),
+            sets: sets.clone(),
+        });
+        let options = WalsyOptions {
+            enable_auto_pipelining: false,
+            ..WalsyOptions::default()
+        };
+        let _client = Walsy::new(requester, options);
+        assert!(sets.lock().unwrap().is_empty());
+        assert!(!enabled.load(std::sync::atomic::Ordering::Relaxed));
+
+        let enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sets = Arc::new(Mutex::new(Vec::new()));
+        let requester = Arc::new(ReadYourWritesRequester {
+            enabled: enabled.clone(),
+            sets: sets.clone(),
+        });
+        let options = WalsyOptions {
+            read_your_writes: Some(false),
+            enable_auto_pipelining: false,
+            ..WalsyOptions::default()
+        };
+        let _client = Walsy::new(requester, options);
+        assert_eq!(*sets.lock().unwrap(), vec![false]);
+        assert!(!enabled.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[tokio::test]

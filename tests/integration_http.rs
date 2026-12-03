@@ -14,6 +14,7 @@ use walsy_cache::{
 enum Reply {
     Json(u16, String),
     HangUp,
+    Silence,
 }
 
 struct Mock {
@@ -53,6 +54,11 @@ fn start(replies: Vec<Reply>) -> Mock {
             seen_auths.lock().unwrap().push(auth);
             match reply {
                 Reply::HangUp => {
+                    drop(stream);
+                }
+                Reply::Silence => {
+                    // Hold the connection open without ever replying.
+                    std::thread::sleep(Duration::from_secs(2));
                     drop(stream);
                 }
                 Reply::Json(status, payload) => write_reply(&mut stream, status, &payload),
@@ -117,7 +123,7 @@ fn write_reply(stream: &mut TcpStream, status: u16, payload: &str) {
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-fn client(mock: &Mock, retry: RetryConfig) -> Walsy {
+fn client(mock: &Mock, retry: RetryConfig, timeout: Option<Duration>) -> Walsy {
     let http = HttpClient::new(HttpClientConfig {
         base_url: format!("http://{}", mock.addr),
         headers: vec![("Authorization".into(), "Bearer secret".into())],
@@ -125,6 +131,7 @@ fn client(mock: &Mock, retry: RetryConfig) -> Walsy {
         response_encoding: ResponseEncoding::Plain,
         read_your_writes: false,
         keep_alive: false,
+        timeout,
     })
     .unwrap();
     Walsy::new(
@@ -142,7 +149,7 @@ async fn command_returns_string_reply() {
         200,
         json!({ "result": "value" }).to_string(),
     )]);
-    let client = client(&mock, RetryConfig::Disabled);
+    let client = client(&mock, RetryConfig::Disabled, None);
 
     let value = client.get("k").await.unwrap();
     assert_eq!(value, json!("value"));
@@ -156,7 +163,7 @@ async fn command_returns_numeric_reply() {
         200,
         json!({ "result": "42" }).to_string(),
     )]);
-    let client = client(&mock, RetryConfig::Disabled);
+    let client = client(&mock, RetryConfig::Disabled, None);
 
     let value = client.incr("n").await.unwrap();
     assert_eq!(value, json!(42));
@@ -170,7 +177,7 @@ async fn error_reply_surfaces_as_walsy_error() {
         200,
         json!({ "error": "boom" }).to_string(),
     )]);
-    let client = client(&mock, RetryConfig::Disabled);
+    let client = client(&mock, RetryConfig::Disabled, None);
 
     let error = client.get("k").await.unwrap_err();
     assert!(matches!(error, WalsyError::Message(_)));
@@ -190,7 +197,7 @@ async fn http_error_is_not_retried() {
         retries: 1,
         backoff: Arc::new(|_| 0),
     };
-    let client = client(&mock, retry);
+    let client = client(&mock, retry, None);
 
     let error = client.get("k").await.unwrap_err();
     assert_eq!(error.text(), r#"boom, command was: ["GET","k"]"#);
@@ -207,7 +214,7 @@ async fn network_failure_is_retried_then_succeeds() {
         retries: 1,
         backoff: Arc::new(|_| 0),
     };
-    let client = client(&mock, retry);
+    let client = client(&mock, retry, None);
 
     let value = client.get("k").await.unwrap();
     assert_eq!(value, json!(1));
@@ -219,4 +226,17 @@ async fn network_failure_is_retried_then_succeeds() {
         mock.auths(),
         vec!["Bearer secret".to_owned(), "Bearer secret".to_owned()]
     );
+}
+
+#[tokio::test]
+async fn request_timeout_returns_walsy_error() {
+    let mock = start(vec![Reply::Silence]);
+    let client = client(
+        &mock,
+        RetryConfig::Disabled,
+        Some(Duration::from_millis(100)),
+    );
+
+    let error = client.get("k").await.unwrap_err();
+    assert!(matches!(error, WalsyError::Message(_)), "got {error:?}");
 }

@@ -50,6 +50,7 @@ fn client(base: &str, automatic_deserialization: bool) -> Walsy {
         response_encoding: walsy_cache::ResponseEncoding::Plain,
         read_your_writes: false,
         keep_alive: false,
+        timeout: None,
     })
     .unwrap();
     let options = WalsyOptions {
