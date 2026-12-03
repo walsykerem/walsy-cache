@@ -471,17 +471,34 @@ async fn read_event_stream(
             break;
         };
         buffer.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(index) = buffer.find('\n') {
-            let line = buffer[..index].trim_end_matches('\r').to_owned();
-            buffer.drain(..=index);
-            if let Some(data) = line.strip_prefix("data:") {
-                on_message(data.trim_start().to_owned());
-            }
-        }
+        dispatch_complete_lines(&mut buffer, &on_message);
         if buffer.len() > MAX_BUFFER_SIZE {
             eprintln!("Stream reading error: Buffer size exceeded (1MB)");
             break;
         }
+    }
+    dispatch_trailing_line(&mut buffer, &on_message);
+}
+
+/// Dispatches every complete line, leaving a partial trailing line in `buffer`.
+fn dispatch_complete_lines(buffer: &mut String, on_message: &MessageHandler) {
+    while let Some(index) = buffer.find('\n') {
+        let line = buffer[..index].trim_end_matches('\r').to_owned();
+        buffer.drain(..=index);
+        dispatch_event_line(&line, on_message);
+    }
+}
+
+/// A stream can end without a trailing newline; its last event still counts.
+fn dispatch_trailing_line(buffer: &mut String, on_message: &MessageHandler) {
+    let line = buffer.trim_end_matches('\r').to_owned();
+    buffer.clear();
+    dispatch_event_line(&line, on_message);
+}
+
+fn dispatch_event_line(line: &str, on_message: &MessageHandler) {
+    if let Some(data) = line.strip_prefix("data:") {
+        on_message(data.trim_start().to_owned());
     }
 }
 
@@ -738,5 +755,24 @@ mod tests {
     fn encodes_path_segments() {
         assert_eq!(encode_path_segment("a/b?c").unwrap(), "a%2Fb%3Fc");
         assert!(encode_path_segment("..").is_err());
+    }
+
+    #[test]
+    fn event_stream_flushes_a_final_line_without_newline() {
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        let handler: MessageHandler = Arc::new(move |line| sink.lock().unwrap().push(line));
+
+        let mut buffer = String::from("data: first\n");
+        dispatch_complete_lines(&mut buffer, &handler);
+        buffer.push_str("data: second");
+        dispatch_complete_lines(&mut buffer, &handler);
+        assert_eq!(*seen.lock().unwrap(), vec!["first".to_owned()]);
+
+        dispatch_trailing_line(&mut buffer, &handler);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["first".to_owned(), "second".to_owned()]
+        );
     }
 }
