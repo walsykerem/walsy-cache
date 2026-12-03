@@ -126,6 +126,37 @@ async function concurrent(encodeArgs: Encoder): Promise<number> {
   return total / ((performance.now() - start) / 1000);
 }
 
+// 100 commands per request, one request at a time on one socket.
+async function batchSequential(): Promise<Record<string, number>> {
+  const requests = 100;
+  const total = requests * BATCH_COMMANDS;
+  const agent = fresh();
+  const durations: number[] = [];
+  const start = performance.now();
+  try {
+    for (let round = 0; round < requests; round++) {
+      const commands: unknown[][] = [];
+      for (let step = 0; step < CYCLES_PER_BATCH; step++) commands.push(...cycle(round * CYCLES_PER_BATCH + step));
+      const tick = performance.now();
+      const payload = JSON.parse(await post(agent, encode(commands))) as Reply;
+      if (!Array.isArray(payload.result) || payload.result.length !== BATCH_COMMANDS) {
+        throw new Error("unexpected batch reply");
+      }
+      durations.push(performance.now() - tick);
+    }
+  } finally {
+    agent.destroy();
+  }
+  const elapsed = (performance.now() - start) / 1000;
+  durations.sort((left, right) => left - right);
+  return {
+    seq_ops_per_s: total / elapsed,
+    seq_mean_ms: durations.reduce((sum, value) => sum + value, 0) / durations.length,
+    seq_p50_ms: percentile(durations, 0.5),
+    seq_p99_ms: percentile(durations, 0.99),
+  };
+}
+
 // 100 commands per request, one socket per worker.
 async function batch(): Promise<number> {
   const total = WORKERS * REQUESTS * BATCH_COMMANDS;
@@ -250,7 +281,7 @@ async function main(): Promise<void> {
       ...(await sequential(encode)),
       conc_ops_per_s: await concurrent(encode),
     },
-    client_batch: { conc_ops_per_s: await batch() },
+    client_batch: { conc_ops_per_s: await batch(), ...(await batchSequential()) },
   };
 
   mkdirSync("bench/results", { recursive: true });

@@ -13,6 +13,7 @@ WORKERS = 32
 SAMPLES = 100
 BATCH_COMMANDS = 100
 BATCH_REQUESTS = 10
+SEQ_BATCH_REQUESTS = 100
 
 CHECKS = {"passed": 0, "failed": 0}
 
@@ -261,6 +262,25 @@ def measure_batch():
     return {"conc_ops_per_s": total / elapsed}
 
 
+def measure_batch_sequential():
+    """One connection, 100 requests of 100 commands each, one request at a time."""
+    total = SEQ_BATCH_REQUESTS * BATCH_COMMANDS
+    batches = [workload(BATCH_COMMANDS) for _ in range(SEQ_BATCH_REQUESTS)]
+    connection = Client()
+    durations = []
+    try:
+        connection.batch(batches[0])  # warm the connection and server path
+        start = time.perf_counter()
+        for batch in batches:
+            tick = time.perf_counter()
+            connection.batch(batch)
+            durations.append((time.perf_counter() - tick) * 1000)
+        elapsed = time.perf_counter() - start
+    finally:
+        connection.close()
+    return summary(durations, total, elapsed)
+
+
 def main():
     probe = Client()
     correctness(probe)
@@ -283,6 +303,7 @@ def main():
     result["native"].update(measure_concurrent(Native, Native.do))
     result["client"].update(measure_concurrent(Client, Client.call))
     result["client_batch"] = measure_batch()
+    result["client_batch"].update(measure_batch_sequential())
 
     probe = Client()
     correctness(probe)

@@ -1,9 +1,12 @@
 // Correctness checks and speed measurement for the walsy protocol.
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use futures_util::future::join_all;
 use serde_json::{json, Value};
-use walsy_cache::{HttpClient, HttpClientConfig, Walsy, WalsyOptions};
+use walsy_cache::{HttpClient, HttpClientConfig, Walsy, WalsyError, WalsyOptions};
 
 fn addr() -> &'static str {
     static ADDR: OnceLock<String> = OnceLock::new();
@@ -19,6 +22,8 @@ const WORKERS: usize = 32;
 const PER_WORKER: usize = 100;
 const SEQ_OPS: usize = SEQ * 5;
 const CONC_OPS: usize = WORKERS * PER_WORKER;
+const BATCH_COMMANDS: usize = 100;
+const BATCH_REQUESTS: usize = 100;
 
 #[derive(Default)]
 struct Tally {
@@ -149,6 +154,44 @@ async fn client_sequential(client: &Walsy) -> Result<Value, Box<dyn std::error::
         SEQ_OPS,
         start.elapsed().as_secs_f64(),
     ))
+}
+
+async fn batch_sequential(client: &Walsy) -> Result<Value, Box<dyn std::error::Error>> {
+    let mut durations = Vec::with_capacity(BATCH_REQUESTS);
+    let start = Instant::now();
+    for _ in 0..BATCH_REQUESTS {
+        let tick = Instant::now();
+        let calls: Vec<_> = (0..BATCH_COMMANDS)
+            .map(|step| batch_call(client, step))
+            .collect();
+        let results = join_all(calls).await;
+        durations.push(milliseconds(tick));
+        for (step, result) in results.into_iter().enumerate() {
+            let value = result?;
+            if step % 5 == 1 || step % 5 == 4 {
+                assert_eq!(value, json!(step / 5), "batch step {step}");
+            }
+        }
+    }
+    Ok(stats(
+        &mut durations,
+        BATCH_REQUESTS * BATCH_COMMANDS,
+        start.elapsed().as_secs_f64(),
+    ))
+}
+
+fn batch_call(
+    client: &Walsy,
+    step: usize,
+) -> Pin<Box<dyn Future<Output = Result<Value, WalsyError>> + '_>> {
+    let index = step / 5;
+    match step % 5 {
+        0 => Box::pin(client.set(format!("bench:{index}"), json!(index), Default::default())),
+        1 => Box::pin(client.get(format!("bench:{index}"))),
+        2 => Box::pin(client.incr("counter")),
+        3 => Box::pin(client.hset(format!("h:{index}"), [("f", json!(index))])),
+        _ => Box::pin(client.hget(format!("h:{index}"), "f")),
+    }
 }
 
 async fn concurrent(client: Walsy) -> Result<f64, Box<dyn std::error::Error>> {
@@ -290,6 +333,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         client_sequential(&client).await?,
         concurrent(client.clone()).await?,
     );
+    let batch_seq = batch_sequential(&batched).await?;
     let batch_conc = concurrent(batched).await?;
 
     let result = json!({
@@ -297,7 +341,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "checks": {"passed": checks.passed, "failed": checks.failed},
         "native": native,
         "client": client_stats,
-        "client_batch": {"conc_ops_per_s": batch_conc},
+        "client_batch": attach(batch_seq, batch_conc),
     });
     std::fs::create_dir_all("bench/results")?;
     std::fs::write("bench/results/rust.json", result.to_string())?;

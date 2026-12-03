@@ -14,7 +14,7 @@ RULE = "| --- | --- | ---: | ---: | ---: | ---: | ---: |"
 METRICS = {
     "native": ("seq_ops_per_s", "seq_mean_ms", "seq_p50_ms", "seq_p99_ms", "conc_ops_per_s"),
     "client": ("seq_ops_per_s", "seq_mean_ms", "seq_p50_ms", "seq_p99_ms", "conc_ops_per_s"),
-    "client_batch": ("conc_ops_per_s",),
+    "client_batch": ("seq_ops_per_s", "seq_mean_ms", "seq_p50_ms", "seq_p99_ms", "conc_ops_per_s"),
 }
 
 
@@ -81,16 +81,14 @@ def main():
             continue
         print(mode_line(language, "native HTTP", row["native"]))
         print(mode_line(language, "walsy client", row["client"]))
-        print(
-            f"| {language} | walsy client + batch | - | - | - | - | "
-            f"{metric(row['client_batch'], 'conc_ops_per_s')} |"
-        )
+        print(mode_line(language, "walsy client + batch", row["client_batch"]))
     checks = [
         f"{language} {row['checks']['passed']}/{row['checks']['passed'] + row['checks']['failed']}"
         for language, row in rows.items()
     ]
+    print("\nBatch mode sends 100 commands per request; its latency columns are per request.")
     if checks:
-        print("\nCorrectness checks passed: " + ", ".join(checks))
+        print("Correctness checks passed: " + ", ".join(checks))
 
 
 if __name__ == "__main__":

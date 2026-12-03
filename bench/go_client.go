@@ -20,6 +20,7 @@ const workers = 32
 const samples = 100
 const batchCommands = 100
 const batchRequests = 10
+const seqBatchRequests = 100
 
 type reply struct {
 	Result json.RawMessage `json:"result"`
@@ -40,6 +41,10 @@ type metrics struct {
 }
 
 type batchMetrics struct {
+	SeqOpsPerS  float64 `json:"seq_ops_per_s"`
+	SeqMeanMs   float64 `json:"seq_mean_ms"`
+	SeqP50Ms    float64 `json:"seq_p50_ms"`
+	SeqP99Ms    float64 `json:"seq_p99_ms"`
 	ConcOpsPerS float64 `json:"conc_ops_per_s"`
 }
 
@@ -332,7 +337,30 @@ func measureConcurrent(factory func() (*Client, func(...any) (json.RawMessage, e
 	return metrics{ConcOpsPerS: float64(total) / elapsed}
 }
 
+func measureBatchSequential() metrics {
+	batches := make([][][]any, 0, seqBatchRequests)
+	for len(batches) < seqBatchRequests {
+		batches = append(batches, seqCommands(batchCommands))
+	}
+	client := newClient()
+	if _, err := client.Do("PING"); err != nil {
+		panic(err)
+	}
+	durations := make([]float64, 0, len(batches))
+	start := time.Now()
+	for _, batch := range batches {
+		tick := time.Now()
+		if _, err := client.DoBatch(batch); err != nil {
+			panic(err)
+		}
+		durations = append(durations, float64(time.Since(tick).Microseconds())/1000)
+	}
+	elapsed := time.Since(start).Seconds()
+	return stats(durations, float64(seqBatchRequests*batchCommands)/elapsed)
+}
+
 func measureBatch() batchMetrics {
+	sequential := measureBatchSequential()
 	total := workers * batchRequests * batchCommands
 	gate := make(chan struct{})
 	var group sync.WaitGroup
@@ -360,7 +388,13 @@ func measureBatch() batchMetrics {
 	close(gate)
 	group.Wait()
 	elapsed := time.Since(start).Seconds()
-	return batchMetrics{ConcOpsPerS: float64(total) / elapsed}
+	return batchMetrics{
+		SeqOpsPerS:  sequential.SeqOpsPerS,
+		SeqMeanMs:   sequential.SeqMeanMs,
+		SeqP50Ms:    sequential.SeqP50Ms,
+		SeqP99Ms:    sequential.SeqP99Ms,
+		ConcOpsPerS: float64(total) / elapsed,
+	}
 }
 
 func main() {
