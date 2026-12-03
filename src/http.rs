@@ -264,7 +264,7 @@ impl HttpClient {
 
         let has_credentials = !base_url.is_empty() && authorization_token(&headers).is_some();
 
-        // The source client assigns this unconditionally, overriding a caller value.
+        // This encoding is assigned unconditionally, overriding a caller value.
         if config.response_encoding == ResponseEncoding::Base64 {
             headers.retain(|(name, _)| !name.eq_ignore_ascii_case(ENCODING_HEADER));
             headers.push((ENCODING_HEADER.into(), "base64".into()));
@@ -390,7 +390,7 @@ fn merge_headers(base: &Headers, extra: &[(String, String)]) -> Headers {
 }
 
 fn base64_decode(value: &str) -> String {
-    // The source client returns the raw string when the payload is not valid base64.
+    // A payload that is not valid base64 is returned as the raw string.
     match base64::engine::general_purpose::STANDARD.decode(value) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(_) => value.to_owned(),
@@ -417,8 +417,7 @@ fn decode_values(value: Value) -> Value {
     }
 }
 
-/// Decodes an element of a nested array; the source decodes those recursively, so an object
-/// becomes null.
+/// Decodes an element of a nested array recursively, so an object becomes null.
 fn decode_nested(value: Value) -> Value {
     match value {
         Value::Array(items) => Value::Array(items.into_iter().map(decode_nested).collect()),
@@ -550,7 +549,7 @@ impl Requester for HttpClient {
                         .as_ref()
                         .is_some_and(|flag| flag.load(Ordering::Relaxed))
                     {
-                        // The source client turns an aborted request into a null result.
+                        // An aborted request becomes a null result.
                         return Ok(Response {
                             result: Some(Value::Null),
                             error: None,
@@ -633,8 +632,8 @@ impl HttpClient {
             *self.sync_token.lock().unwrap() = token;
         }
 
-        // The source client only takes the SSE path when a message handler is attached;
-        // without one it parses the body like any other response.
+        // The SSE path is taken only when a message handler is attached; without one the
+        // body is parsed like any other response.
         if is_event_stream {
             if let Some(on_message) = req.on_message.clone() {
                 let cancelled = req.cancelled.clone();

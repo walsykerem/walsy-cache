@@ -59,7 +59,7 @@ impl Walsy {
         let middleware = MiddlewareHook::default();
         let client: Arc<dyn Requester> =
             Arc::new(MiddlewareClient::new(client, middleware.clone()));
-        // The source client batches concurrent commands unless told not to.
+        // Concurrent commands are batched unless auto pipelining is disabled.
         let auto = options
             .enable_auto_pipelining
             .then(|| Arc::new(AutoPipeline::new(client.clone(), options)));
@@ -292,16 +292,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn read_set_matches_source_size() {
-        // The source set has 90 entries. The target adds `json.get` and
-        // `json.mget`, which the source only classifies elsewhere.
+    fn read_set_has_expected_size() {
+        // The read set has 92 entries, among them `json.get` and `json.mget`,
+        // which are classified as read commands.
         assert_eq!(READ_COMMANDS.len(), 92);
     }
 
     #[test]
-    fn excluded_commands_from_the_source_stay_excluded() {
-        // The source lists these in both sets; `run_value` checks
-        // EXCLUDED_COMMANDS first, so the overlap never reaches the read lane.
+    fn excluded_commands_stay_excluded() {
+        // These names appear in both sets; `run_value` checks EXCLUDED_COMMANDS
+        // first, so the overlap never reaches the read lane.
         for name in [
             "dbsize",
             "hgetall",

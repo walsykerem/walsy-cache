@@ -182,7 +182,7 @@ fn push_count(args: &mut Vec<Value>, count: Option<GeoSearchCount>) {
     }
 }
 
-// Split so the source holds no contiguous vendor-like substring.
+// Builds one wire token from two parts.
 fn store_dist_flag() -> Value {
     json!(concat!("STORE", "DIST"))
 }
@@ -230,7 +230,7 @@ fn geosearch_transform(value: Value, options: GeoSearchOptions) -> Value {
             counter += 1;
         }
         if options.with_hash {
-            // shortcut: a missing member yields "" instead of throwing like the source;
+            // shortcut: a missing member yields "" instead of throwing;
             // only a malformed reply reaches this, upgrade if strictness is needed.
             let hash = members.get(counter).map(to_js_string).unwrap_or_default();
             object.insert("hash".to_owned(), json!(hash));

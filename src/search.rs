@@ -272,7 +272,7 @@ pub fn build_query_command(wire: &str, name: &str, options: Option<&QueryOptions
         command.push(json!(highlight.fields.len().to_string()));
         command.extend(highlight.fields.iter().map(|field| json!(field)));
         if let (Some(pre), Some(post)) = (&highlight.pre_tag, &highlight.post_tag) {
-            // Empty tags are falsy in the source client and suppress TAGS.
+            // Empty tags are falsy and suppress TAGS.
             if !pre.is_empty() && !post.is_empty() {
                 command.push(json!("TAGS"));
                 command.push(json!(pre));
@@ -673,7 +673,7 @@ fn js_parse_int(text: &str) -> Option<i64> {
 
 /// Parses the number returned by `SEARCH.COUNT`.
 pub fn parse_count_response(result: Value) -> Value {
-    // The source keeps a numeric reply and truncates a string one with `parseInt`.
+    // A numeric reply is kept as is; a string reply is truncated with `parseInt`.
     match result {
         Value::Number(_) => result,
         Value::String(text) => js_parse_int(&text)
@@ -795,7 +795,7 @@ fn parse_buckets(items: &[Value]) -> Value {
 }
 
 fn coerce_numeric_string(value: &Value) -> Value {
-    // The source leaves the empty string and unparseable text untouched.
+    // The empty string and unparseable text are left untouched.
     match value {
         Value::String(text) if !text.is_empty() => {
             crate::util::js_number_from_str(text).unwrap_or_else(|| value.clone())

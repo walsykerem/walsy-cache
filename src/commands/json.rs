@@ -100,7 +100,7 @@ fn json_arrtrim_args(
 
 fn json_get_args(key: Value, options: JsonGetOptions, paths: Vec<Value>) -> Vec<Value> {
     let mut args = vec![json!("JSON.GET"), key];
-    // The source only sends a tag when the value is truthy.
+    // A tag is sent only when its value is truthy.
     for (tag, value) in [
         ("INDENT", options.indent),
         ("NEWLINE", options.newline),

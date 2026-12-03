@@ -177,7 +177,7 @@ impl Cmd {
 
 /// Serializes one argument the way the wire format expects it: strings,
 /// numbers and booleans are sent as-is, everything else as JSON text (`null`
-/// included, matching the reference client).
+/// included).
 pub fn serialize(value: Value) -> Value {
     let value = crate::util::normalize_numbers(value);
     match &value {

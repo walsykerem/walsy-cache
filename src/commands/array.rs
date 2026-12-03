@@ -66,7 +66,7 @@ fn ar_info_transform(result: Value) -> Value {
     let mut object = Map::new();
     for (field, value) in entries {
         let field = to_js_string(&field);
-        // The source only upper-cases a hyphen followed by a lowercase letter.
+        // Only uppercase a hyphen followed by a lowercase letter.
         let mut name = String::with_capacity(field.len());
         let mut chars = field.chars().peekable();
         while let Some(ch) = chars.next() {

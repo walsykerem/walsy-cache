@@ -349,7 +349,7 @@ fn xclaim_args(
     if options.just_id {
         args.push(json!("JUSTID"));
     }
-    // The source client skips a falsy value here, so `0` is dropped.
+    // A falsy value is skipped here, so `0` is dropped.
     if let Some(last_id) = options.last_id.filter(|id| *id != 0) {
         args.push(json!("LASTID"));
         args.push(json!(last_id));
@@ -468,7 +468,7 @@ fn xpending_range_args(
     options: XPendingOptions,
 ) -> Vec<Value> {
     let mut args = vec![json!("XPENDING"), key.into(), group.into()];
-    // A zero idle window means "no filter", so it is left out like the reference client.
+    // A zero idle window means "no filter", so it is left out.
     if let Some(idle) = options.idle.filter(|idle| *idle > 0) {
         args.push(json!("IDLE"));
         args.push(json!(idle));

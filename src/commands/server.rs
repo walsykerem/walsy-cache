@@ -164,7 +164,7 @@ fn collect(values: impl IntoIterator<Item = impl Into<Value>>) -> Vec<Value> {
     values.into_iter().map(Into::into).collect()
 }
 
-// The source client stringifies every non-string argument before sending it.
+// Every non-string argument is stringified before it is sent.
 fn exec_args(values: impl IntoIterator<Item = impl Into<Value>>) -> Vec<Value> {
     collect(values)
         .into_iter()

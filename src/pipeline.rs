@@ -218,7 +218,7 @@ impl AutoPipeline {
             }
             let results = pipeline.exec_keep_errors().await;
             for (job, result) in jobs.into_iter().zip(results) {
-                // The source prefixes every batched failure with this exact text.
+                // Prefixes every batched failure with this exact text.
                 let result = result.map_err(|error| {
                     WalsyError::message(format!("Command failed: {}", error.text()))
                 });
@@ -226,7 +226,7 @@ impl AutoPipeline {
             }
         };
 
-        // The source dispatches both pipelines in the same tick.
+        // Dispatches both pipelines in the same tick.
         tokio::join!(
             run(client.clone(), write_jobs),
             run(client.clone(), read_jobs)

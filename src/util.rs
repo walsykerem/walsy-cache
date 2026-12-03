@@ -10,7 +10,7 @@ fn strip_bom(value: &str) -> &str {
     value.strip_prefix('\u{FEFF}').unwrap_or(value)
 }
 
-/// Same text `Number.prototype.toString` produces for the value.
+/// Renders a number as `Number.prototype.toString` does.
 fn js_number_to_string(number: f64) -> String {
     if number == 0.0 {
         return "0".to_owned();
@@ -31,7 +31,7 @@ fn number_matches(raw: &str, parsed: &serde_json::Number) -> bool {
 }
 
 /// Parses JSON strings recursively, keeping values that do not round-trip
-/// (large integers, malformed JSON) in their original form.
+/// (large integers, malformed JSON) as the text they arrived as.
 fn parse_recursive(value: &Value) -> Value {
     match value {
         Value::String(text) => {
@@ -113,7 +113,7 @@ pub fn kv_array_to_object(value: Value) -> Value {
     }
 }
 
-/// Same as `JSON.parse` in the source client: keeps the original text when parsing fails.
+/// Parses text like `JSON.parse`: keeps the input text when parsing fails.
 pub fn parse_js_json(value: Value) -> Value {
     match value {
         Value::String(text) => serde_json::from_str::<Value>(strip_bom(&text))
@@ -123,7 +123,7 @@ pub fn parse_js_json(value: Value) -> Value {
     }
 }
 
-/// Integral doubles print without a decimal part in the source client.
+/// Integral doubles print without a decimal part.
 pub(crate) fn normalize_numbers(value: Value) -> Value {
     match value {
         Value::Number(number) => number
@@ -140,7 +140,7 @@ pub(crate) fn normalize_numbers(value: Value) -> Value {
     }
 }
 
-/// The source keeps a hash value as text when `Number(value)` is not a safe integer.
+/// Keeps a hash value as text when `Number(value)` is not a safe integer.
 fn hgetall_value(raw: Value) -> Value {
     let Value::String(text) = &raw else {
         return parse_js_json(raw);
@@ -250,8 +250,8 @@ pub fn geo_pos_to_coordinates(result: Value) -> Value {
         let (Some(longitude), Some(latitude)) = (pair.first(), pair.get(1)) else {
             continue;
         };
-        // The source client drops members whose coordinate is falsy but still emits a
-        // null coordinate when `parseFloat` cannot read the value.
+        // Members with a falsy coordinate are dropped, but a value `parseFloat`
+        // cannot read still yields a null coordinate.
         let coordinate = |value: &Value| -> Option<Value> {
             match value {
                 Value::Null => None,
@@ -276,7 +276,7 @@ pub fn geo_pos_to_coordinates(result: Value) -> Value {
     Value::Array(coordinates)
 }
 
-/// Converts a value the way `String(value)` does in the source client.
+/// Converts a value the way `String(value)` does.
 pub fn to_js_string(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
@@ -287,7 +287,7 @@ pub fn to_js_string(value: &Value) -> String {
     }
 }
 
-/// Reports JavaScript truthiness, which the source client leans on with `if (!result)`.
+/// Reports JavaScript truthiness for `if (!result)` checks.
 pub fn js_truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -298,7 +298,7 @@ pub fn js_truthy(value: &Value) -> bool {
     }
 }
 
-/// Converts a value the way `Number(value)` does in the source client.
+/// Converts a value the way `Number(value)` does.
 /// Keeps JavaScript number formatting: a whole value prints without a decimal part.
 /// `Number.parseFloat(value)` as a JSON value.
 pub fn js_float_number(value: &Value) -> Value {
@@ -367,8 +367,8 @@ pub fn js_parse_float(text: &str) -> Option<f64> {
     text[..end].parse::<f64>().ok()
 }
 
-/// `Number(string)` for the source client: hexadecimal, binary and octal literals
-/// and the empty string are numeric there.
+/// `Number(string)` coercion: hexadecimal, binary and octal literals and the
+/// empty string are numeric.
 pub fn js_number_from_str(text: &str) -> Option<Value> {
     let text = text.trim();
     if text.is_empty() {
@@ -391,7 +391,7 @@ pub fn js_number_from_str(text: &str) -> Option<Value> {
     text.parse::<f64>().ok().map(js_number_value)
 }
 
-/// Converts a value the way `Number(value)` does in the source client.
+/// Converts a value the way `Number(value)` does.
 pub fn to_js_number(value: &Value) -> Value {
     match value {
         Value::Number(_) => value.clone(),

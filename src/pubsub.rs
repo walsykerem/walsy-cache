@@ -127,7 +127,7 @@ impl<'a> Subscriber<'a> {
                 automatic_deserialization,
             );
         });
-        // The source opens one stream per channel and keeps the name in the path.
+        // One stream is opened per channel, with the channel name kept in the path.
         let mut outcome = None;
         for name in names {
             let cmd = Cmd::new(vec![], self.client.options.exec_options())
@@ -173,8 +173,7 @@ fn parsed_message(text: &str, automatic_deserialization: bool) -> Value {
     }
 }
 
-/// Splits `type,pattern?,channel,message` and dispatches the event the way the
-/// source client does.
+/// Splits `type,pattern?,channel,message` and dispatches the event.
 fn handle_message(
     listeners: &Listeners,
     muted: &Arc<Mutex<HashSet<String>>>,

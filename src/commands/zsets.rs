@@ -123,7 +123,7 @@ fn zrange_tail(args: &mut Vec<Value>, opts: ZRangeOptions) {
     if opts.by_score {
         args.push(json!("BYSCORE"));
     }
-    // The source client pushes both when both are set.
+    // Emits both tokens when both flags are set.
     if opts.by_lex {
         args.push(json!("BYLEX"));
     }
