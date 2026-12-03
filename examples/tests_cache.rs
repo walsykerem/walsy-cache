@@ -1,8 +1,628 @@
 #![allow(dead_code)]
 use super::harness::*;
+use super::*;
+
+fn value_body(value: Value, ttl_ms: Option<u64>) -> String {
+    let mut body = json!({ "value": value });
+    if let Some(ms) = ttl_ms {
+        body["ttl_ms"] = json!(ms);
+    }
+    body.to_string()
+}
+
+fn counter(raw: &str, name: &str) -> u64 {
+    json_body(raw)[name].as_u64().unwrap_or_default()
+}
+
+fn ratio(raw: &str) -> f64 {
+    json_body(raw)["hit_ratio"].as_f64().unwrap_or(-1.0)
+}
+
+// ---------------------------------------------------------------------------
+// PUT validators and TTL metadata
+// ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn placeholder() {
+async fn put_returns_ok_and_validators() {
     let fixture = Fixture::plain().await;
-    assert_eq!(status(&fixture.get("/metrics").await), 200);
+    let raw = fixture
+        .put("/k/alpha", &value_body(json!({"n": 1}), Some(1500)))
+        .await;
+    assert_eq!(status(&raw), 200, "raw={raw}");
+    assert_eq!(json_body(&raw), json!({"ok": true}));
+    assert_eq!(header(&raw, "X-Cache"), Some("MISS"));
+    assert!(
+        header(&raw, "ETag").unwrap().starts_with('"'),
+        "ETag must be a quoted tag, raw={raw}"
+    );
+    assert!(
+        header(&raw, "Last-Modified").unwrap().ends_with(" GMT"),
+        "Last-Modified must be GMT, raw={raw}"
+    );
+    assert_eq!(
+        header(&raw, "Cache-Control"),
+        Some("max-age=2"),
+        "1500ms must round up to 2, raw={raw}"
+    );
+}
+
+#[tokio::test]
+async fn put_without_ttl_reports_zero_max_age() {
+    let fixture = Fixture::plain().await;
+    let raw = fixture
+        .put("/k/no-ttl", &value_body(json!("plain"), None))
+        .await;
+    assert_eq!(status(&raw), 200, "raw={raw}");
+    assert_eq!(header(&raw, "Cache-Control"), Some("max-age=0"));
+    assert_eq!(header(&raw, "X-Cache"), Some("MISS"));
+}
+
+#[tokio::test]
+async fn put_max_age_rounds_up_any_partial_second() {
+    let fixture = Fixture::plain().await;
+    let one = fixture.put("/k/one", &value_body(json!(1), Some(1))).await;
+    assert_eq!(header(&one, "Cache-Control"), Some("max-age=1"));
+    let two = fixture
+        .put("/k/two", &value_body(json!(2), Some(1200)))
+        .await;
+    assert_eq!(header(&two, "Cache-Control"), Some("max-age=2"));
+    let exact = fixture
+        .put("/k/exact", &value_body(json!(3), Some(4000)))
+        .await;
+    assert_eq!(header(&exact, "Cache-Control"), Some("max-age=4"));
+}
+
+#[tokio::test]
+async fn get_hit_returns_value_and_validators() {
+    let fixture = Fixture::plain().await;
+    let put = fixture
+        .put("/k/obj", &value_body(json!({"hello": "world"}), Some(3000)))
+        .await;
+    let etag = header(&put, "ETag").unwrap().to_owned();
+    let last = header(&put, "Last-Modified").unwrap().to_owned();
+    let raw = fixture.get("/k/obj").await;
+    assert_eq!(status(&raw), 200, "raw={raw}");
+    assert_eq!(json_body(&raw), json!({"hello": "world"}));
+    assert_eq!(header(&raw, "X-Cache"), Some("HIT"));
+    assert_eq!(header(&raw, "ETag"), Some(etag.as_str()));
+    assert_eq!(header(&raw, "Last-Modified"), Some(last.as_str()));
+    assert_eq!(
+        header(&raw, "Cache-Control"),
+        Some("max-age=3"),
+        "remaining lifetime must cover the 3000ms TTL, raw={raw}"
+    );
+}
+
+#[tokio::test]
+async fn etag_stays_stable_across_reads() {
+    let fixture = Fixture::plain().await;
+    fixture
+        .put("/k/stable", &value_body(json!([1, 2]), None))
+        .await;
+    let first = fixture.get("/k/stable").await;
+    let second = fixture.get("/k/stable").await;
+    assert_eq!(header(&first, "ETag"), header(&second, "ETag"));
+    assert_eq!(header(&first, "ETag"), header(&first, "ETag"));
+    assert_eq!(header(&first, "X-Cache"), Some("HIT"));
+    assert_eq!(header(&second, "X-Cache"), Some("HIT"));
+}
+
+// ---------------------------------------------------------------------------
+// Conditional requests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn if_none_match_matching_returns_304() {
+    let fixture = Fixture::plain().await;
+    let put = fixture
+        .put("/k/cond", &value_body(json!("cond"), Some(5000)))
+        .await;
+    let etag = header(&put, "ETag").unwrap().to_owned();
+    let raw = fixture
+        .send(&request("GET", "/k/cond", &[("If-None-Match", &etag)], ""))
+        .await;
+    assert_eq!(status(&raw), 304, "raw={raw}");
+    assert_eq!(body(&raw), "");
+    assert_eq!(header(&raw, "ETag"), Some(etag.as_str()));
+    assert_eq!(header(&raw, "X-Cache"), Some("HIT"));
+    assert!(header(&raw, "Cache-Control").is_some());
+}
+
+#[tokio::test]
+async fn if_none_match_accepts_weak_and_listed_tags() {
+    let fixture = Fixture::plain().await;
+    let put = fixture.put("/k/list", &value_body(json!(true), None)).await;
+    let etag = header(&put, "ETag").unwrap().to_owned();
+    let weak = fixture
+        .send(&request(
+            "GET",
+            "/k/list",
+            &[("If-None-Match", &format!("W/{etag}"))],
+            "",
+        ))
+        .await;
+    assert_eq!(status(&weak), 304, "weak tag must match, raw={weak}");
+    let listed = fixture
+        .send(&request(
+            "GET",
+            "/k/list",
+            &[("If-None-Match", &format!("\"other\", {etag}"))],
+            "",
+        ))
+        .await;
+    assert_eq!(status(&listed), 304, "listed tag must match, raw={listed}");
+}
+
+#[tokio::test]
+async fn if_none_match_nonmatching_returns_200() {
+    let fixture = Fixture::plain().await;
+    fixture
+        .put("/k/no-match", &value_body(json!("x"), None))
+        .await;
+    let raw = fixture
+        .send(&request(
+            "GET",
+            "/k/no-match",
+            &[("If-None-Match", "\"ffffffffffffffff\"")],
+            "",
+        ))
+        .await;
+    assert_eq!(status(&raw), 200, "raw={raw}");
+    assert_eq!(header(&raw, "X-Cache"), Some("HIT"));
+    assert_eq!(json_body(&raw), json!("x"));
+}
+
+#[tokio::test]
+async fn if_modified_since_matching_returns_304() {
+    let fixture = Fixture::plain().await;
+    let put = fixture
+        .put("/k/dated", &value_body(json!("dated"), None))
+        .await;
+    let last = header(&put, "Last-Modified").unwrap().to_owned();
+    let raw = fixture
+        .send(&request(
+            "GET",
+            "/k/dated",
+            &[("If-Modified-Since", &last)],
+            "",
+        ))
+        .await;
+    assert_eq!(
+        status(&raw),
+        304,
+        "a revalidation with the served Last-Modified must answer 304, raw={raw}"
+    );
+    assert_eq!(body(&raw), "");
+}
+
+// ---------------------------------------------------------------------------
+// Missing keys and TTL boundaries
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn get_missing_key_returns_404_no_store() {
+    let fixture = Fixture::plain().await;
+    let raw = fixture.get("/k/absent").await;
+    assert_eq!(status(&raw), 404, "raw={raw}");
+    assert_eq!(json_body(&raw), json!({"error": "not found"}));
+    assert_eq!(header(&raw, "Cache-Control"), Some("no-store"));
+    assert_eq!(header(&raw, "X-Cache"), Some("MISS"));
+}
+
+#[tokio::test]
+async fn expired_ttl_returns_404_and_purges() {
+    let fixture = Fixture::plain().await;
+    fixture
+        .put("/k/short", &value_body(json!("gone"), Some(60)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let raw = fixture.get("/k/short").await;
+    assert_eq!(status(&raw), 404, "raw={raw}");
+    assert_eq!(json_body(&raw), json!({"error": "not found"}));
+    assert_eq!(header(&raw, "Cache-Control"), Some("no-store"));
+    assert_eq!(header(&raw, "X-Cache"), Some("MISS"));
+    let metrics = fixture.get("/metrics").await;
+    assert_eq!(counter(&metrics, "entries"), 0);
+    assert_eq!(counter(&metrics, "misses"), 1);
+}
+
+#[tokio::test]
+async fn zero_ttl_is_immediately_gone() {
+    let fixture = Fixture::plain().await;
+    let put = fixture
+        .put("/k/zero", &value_body(json!("zero"), Some(0)))
+        .await;
+    assert_eq!(header(&put, "Cache-Control"), Some("max-age=0"));
+    let raw = fixture.get("/k/zero").await;
+    assert_eq!(status(&raw), 404, "raw={raw}");
+    assert_eq!(header(&raw, "Cache-Control"), Some("no-store"));
+}
+
+#[tokio::test]
+async fn two_second_ttl_keeps_max_age_at_two() {
+    let fixture = Fixture::plain().await;
+    let put = fixture
+        .put("/k/long", &value_body(json!("long"), Some(2000)))
+        .await;
+    assert_eq!(header(&put, "Cache-Control"), Some("max-age=2"));
+    let raw = fixture.get("/k/long").await;
+    assert_eq!(
+        header(&raw, "Cache-Control"),
+        Some("max-age=2"),
+        "fresh 2000ms entry must expose the remaining whole TTL, raw={raw}"
+    );
+}
+
+#[tokio::test]
+async fn put_replaces_existing_value() {
+    let fixture = Fixture::plain().await;
+    fixture
+        .put("/k/replace", &value_body(json!("old"), None))
+        .await;
+    fixture
+        .put("/k/replace", &value_body(json!("new"), None))
+        .await;
+    let raw = fixture.get("/k/replace").await;
+    assert_eq!(json_body(&raw), json!("new"));
+    assert_eq!(counter(&fixture.get("/metrics").await, "entries"), 1);
+}
+
+#[tokio::test]
+async fn delete_removes_entry_and_validators() {
+    let fixture = Fixture::plain().await;
+    let put = fixture.put("/k/del", &value_body(json!("bye"), None)).await;
+    let etag = header(&put, "ETag").unwrap().to_owned();
+    let deleted = fixture.send(&request("DELETE", "/k/del", &[], "")).await;
+    assert_eq!(status(&deleted), 204, "raw={deleted}");
+    let raw = fixture.get("/k/del").await;
+    assert_eq!(status(&raw), 404);
+    let conditional = fixture
+        .send(&request("GET", "/k/del", &[("If-None-Match", &etag)], ""))
+        .await;
+    assert_eq!(status(&conditional), 404, "raw={conditional}");
+}
+
+#[tokio::test]
+async fn head_returns_headers_without_body() {
+    let fixture = Fixture::plain().await;
+    fixture
+        .put("/k/head", &value_body(json!("body"), None))
+        .await;
+    let raw = fixture.send(&request("HEAD", "/k/head", &[], "")).await;
+    assert_eq!(status(&raw), 200, "raw={raw}");
+    assert_eq!(header(&raw, "X-Cache"), Some("HIT"));
+    assert!(header(&raw, "ETag").is_some());
+    assert_eq!(body(&raw), "");
+    assert_eq!(counter(&fixture.get("/metrics").await, "hits"), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Stats counters
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn metrics_start_at_zero() {
+    let fixture = Fixture::plain().await;
+    let raw = fixture.get("/metrics").await;
+    assert_eq!(status(&raw), 200, "raw={raw}");
+    assert_eq!(counter(&raw, "hits"), 0);
+    assert_eq!(counter(&raw, "misses"), 0);
+    assert_eq!(counter(&raw, "stale"), 0);
+    assert_eq!(counter(&raw, "not_modified"), 0);
+    assert_eq!(counter(&raw, "evictions"), 0);
+    assert_eq!(counter(&raw, "rate_limited"), 0);
+    assert_eq!(counter(&raw, "entries"), 0);
+    assert_eq!(ratio(&raw), 0.0);
+}
+
+#[tokio::test]
+async fn stats_do_not_count_put_as_hit_or_miss() {
+    let fixture = Fixture::plain().await;
+    fixture.put("/k/stats", &value_body(json!("v"), None)).await;
+    let raw = fixture.get("/metrics").await;
+    assert_eq!(counter(&raw, "hits"), 0);
+    assert_eq!(counter(&raw, "misses"), 0);
+    assert_eq!(counter(&raw, "entries"), 1);
+}
+
+#[tokio::test]
+async fn stats_track_one_miss_then_one_hit() {
+    let fixture = Fixture::plain().await;
+    fixture.put("/k/ratio", &value_body(json!("v"), None)).await;
+    let miss = fixture.get("/k/absent-ratio").await;
+    assert_eq!(status(&miss), 404);
+    let hit = fixture.get("/k/ratio").await;
+    assert_eq!(status(&hit), 200);
+    let raw = fixture.get("/metrics").await;
+    assert_eq!(counter(&raw, "hits"), 1);
+    assert_eq!(counter(&raw, "misses"), 1);
+    assert_eq!(ratio(&raw), 0.5);
+    assert_eq!(counter(&raw, "entries"), 1);
+}
+
+#[tokio::test]
+async fn stats_count_304_as_hit_and_not_modified() {
+    let fixture = Fixture::plain().await;
+    let put = fixture.put("/k/nm", &value_body(json!("v"), None)).await;
+    let etag = header(&put, "ETag").unwrap().to_owned();
+    let raw = fixture
+        .send(&request("GET", "/k/nm", &[("If-None-Match", &etag)], ""))
+        .await;
+    assert_eq!(status(&raw), 304, "raw={raw}");
+    let metrics = fixture.get("/metrics").await;
+    assert_eq!(counter(&metrics, "hits"), 1);
+    assert_eq!(counter(&metrics, "misses"), 0);
+    assert_eq!(counter(&metrics, "not_modified"), 1);
+    assert_eq!(ratio(&metrics), 1.0);
+}
+
+#[tokio::test]
+async fn stats_count_stale_serve_without_hit_or_miss() {
+    let fixture = Fixture::start(Config {
+        stale_window: Duration::from_secs(5),
+        ..Config::tests()
+    })
+    .await;
+    fixture
+        .put("/k/stale-stat", &value_body(json!("old"), Some(60)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let raw = fixture
+        .send(&request(
+            "GET",
+            "/k/stale-stat",
+            &[("Cache-Control", "max-stale=5")],
+            "",
+        ))
+        .await;
+    assert_eq!(status(&raw), 200, "raw={raw}");
+    assert_eq!(header(&raw, "X-Cache"), Some("STALE"));
+    let metrics = fixture.get("/metrics").await;
+    assert_eq!(counter(&metrics, "stale"), 1);
+    assert_eq!(counter(&metrics, "hits"), 0);
+    assert_eq!(counter(&metrics, "misses"), 0);
+    assert_eq!(ratio(&metrics), 0.0);
+    assert_eq!(counter(&metrics, "entries"), 0);
+}
+
+#[tokio::test]
+async fn metrics_endpoint_is_no_store() {
+    let fixture = Fixture::plain().await;
+    let raw = fixture.get("/metrics").await;
+    assert_eq!(header(&raw, "Cache-Control"), Some("no-store"));
+}
+
+// ---------------------------------------------------------------------------
+// Stale window semantics
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn stale_without_max_stale_is_a_miss() {
+    let fixture = Fixture::start(Config {
+        stale_window: Duration::from_secs(5),
+        ..Config::tests()
+    })
+    .await;
+    fixture
+        .put("/k/stale-plain", &value_body(json!("v"), Some(60)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let raw = fixture.get("/k/stale-plain").await;
+    assert_eq!(status(&raw), 404, "raw={raw}");
+    assert_eq!(header(&raw, "Cache-Control"), Some("no-store"));
+    assert_eq!(header(&raw, "X-Cache"), Some("MISS"));
+    assert_eq!(counter(&fixture.get("/metrics").await, "stale"), 0);
+}
+
+#[tokio::test]
+async fn stale_is_served_with_max_stale_inside_window() {
+    let fixture = Fixture::start(Config {
+        stale_window: Duration::from_secs(5),
+        ..Config::tests()
+    })
+    .await;
+    fixture
+        .put("/k/stale-ok", &value_body(json!({"v": 1}), Some(60)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let raw = fixture
+        .send(&request(
+            "GET",
+            "/k/stale-ok",
+            &[("Cache-Control", "max-stale=5")],
+            "",
+        ))
+        .await;
+    assert_eq!(status(&raw), 200, "raw={raw}");
+    assert_eq!(json_body(&raw), json!({"v": 1}));
+    assert_eq!(header(&raw, "X-Cache"), Some("STALE"));
+    assert_eq!(header(&raw, "Cache-Control"), Some("max-age=0"));
+    assert_eq!(header(&raw, "Warning"), Some("110 - \"Response is Stale\""));
+}
+
+#[tokio::test]
+async fn stale_beyond_window_is_a_miss() {
+    let fixture = Fixture::start(Config {
+        stale_window: Duration::from_millis(5),
+        ..Config::tests()
+    })
+    .await;
+    fixture
+        .put("/k/stale-out", &value_body(json!("v"), Some(30)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let raw = fixture
+        .send(&request(
+            "GET",
+            "/k/stale-out",
+            &[("Cache-Control", "max-stale=1000")],
+            "",
+        ))
+        .await;
+    assert_eq!(status(&raw), 404, "raw={raw}");
+    assert_eq!(header(&raw, "X-Cache"), Some("MISS"));
+}
+
+#[tokio::test]
+async fn stale_window_zero_never_serves_stale() {
+    let fixture = Fixture::plain().await;
+    fixture
+        .put("/k/stale-off", &value_body(json!("v"), Some(40)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let raw = fixture
+        .send(&request(
+            "GET",
+            "/k/stale-off",
+            &[("Cache-Control", "max-stale=5")],
+            "",
+        ))
+        .await;
+    assert_eq!(status(&raw), 404, "raw={raw}");
+}
+
+#[tokio::test]
+async fn stale_max_stale_too_small_is_a_miss() {
+    let fixture = Fixture::start(Config {
+        stale_window: Duration::from_secs(5),
+        ..Config::tests()
+    })
+    .await;
+    fixture
+        .put("/k/stale-small", &value_body(json!("v"), Some(30)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let raw = fixture
+        .send(&request(
+            "GET",
+            "/k/stale-small",
+            &[("Cache-Control", "max-stale=0")],
+            "",
+        ))
+        .await;
+    assert_eq!(status(&raw), 404, "raw={raw}");
+}
+
+// ---------------------------------------------------------------------------
+// Error route
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn error_route_echoes_status_and_reason() {
+    let fixture = Fixture::plain().await;
+    let cases = [
+        (400, "Bad Request"),
+        (401, "Unauthorized"),
+        (403, "Forbidden"),
+        (404, "Not Found"),
+        (429, "Too Many Requests"),
+        (500, "Internal Server Error"),
+        (502, "Bad Gateway"),
+        (503, "Service Unavailable"),
+        (504, "Gateway Timeout"),
+    ];
+    for (code, reason) in cases {
+        let raw = fixture.get(&format!("/error/{code}")).await;
+        assert_eq!(status(&raw), code, "raw={raw}");
+        assert_eq!(json_body(&raw), json!({ "error": reason }));
+        assert_eq!(header(&raw, "X-Cache"), Some("MISS"));
+    }
+}
+
+#[tokio::test]
+async fn error_route_rejects_unknown_codes() {
+    let fixture = Fixture::plain().await;
+    for bad in ["200", "204", "999", "nope"] {
+        let raw = fixture.get(&format!("/error/{bad}")).await;
+        assert_eq!(status(&raw), 404, "bad={bad} raw={raw}");
+        assert_eq!(json_body(&raw), json!({"error": "not found"}));
+    }
+}
+
+#[tokio::test]
+async fn error_route_is_never_cached() {
+    let fixture = Fixture::plain().await;
+    for _ in 0..3 {
+        let raw = fixture.get("/error/500").await;
+        assert_eq!(status(&raw), 500, "raw={raw}");
+        assert_eq!(header(&raw, "X-Cache"), Some("MISS"));
+    }
+    let metrics = fixture.get("/metrics").await;
+    assert_eq!(counter(&metrics, "hits"), 0);
+    assert_eq!(counter(&metrics, "misses"), 0);
+    assert_eq!(counter(&metrics, "entries"), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Eviction
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn max_entries_evicts_least_recently_used() {
+    let fixture = Fixture::start(Config {
+        max_entries: 2,
+        ..Config::tests()
+    })
+    .await;
+    fixture.put("/k/a", &value_body(json!("a"), None)).await;
+    fixture.put("/k/b", &value_body(json!("b"), None)).await;
+    let a = fixture.get("/k/a").await;
+    assert_eq!(status(&a), 200, "a must be live before eviction, raw={a}");
+    fixture.put("/k/c", &value_body(json!("c"), None)).await;
+    let b = fixture.get("/k/b").await;
+    assert_eq!(
+        status(&b),
+        404,
+        "b is the least recently used entry, raw={b}"
+    );
+    let a = fixture.get("/k/a").await;
+    assert_eq!(status(&a), 200, "a was read and must survive, raw={a}");
+    let c = fixture.get("/k/c").await;
+    assert_eq!(status(&c), 200, "newest entry must be live, raw={c}");
+}
+
+#[tokio::test]
+async fn max_entries_reports_eviction_and_entry_count() {
+    let fixture = Fixture::start(Config {
+        max_entries: 2,
+        ..Config::tests()
+    })
+    .await;
+    fixture.put("/k/a", &value_body(json!("a"), None)).await;
+    fixture.put("/k/b", &value_body(json!("b"), None)).await;
+    fixture.get("/k/a").await;
+    fixture.put("/k/c", &value_body(json!("c"), None)).await;
+    let metrics = fixture.get("/metrics").await;
+    assert!(
+        counter(&metrics, "evictions") >= 1,
+        "one eviction expected, raw={metrics}"
+    );
+    assert_eq!(counter(&metrics, "entries"), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Validation failures
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn put_rejects_invalid_payloads() {
+    let fixture = Fixture::plain().await;
+    let invalid_json = fixture.put("/k/bad", "not json").await;
+    assert_eq!(status(&invalid_json), 400, "raw={invalid_json}");
+    assert_eq!(json_body(&invalid_json), json!({"error": "invalid json"}));
+    let missing_value = fixture
+        .put("/k/bad", &json!({"ttl_ms": 5}).to_string())
+        .await;
+    assert_eq!(status(&missing_value), 400, "raw={missing_value}");
+    assert_eq!(json_body(&missing_value), json!({"error": "missing value"}));
+    let negative = fixture
+        .put("/k/bad", &json!({"value": 1, "ttl_ms": -1}).to_string())
+        .await;
+    assert_eq!(status(&negative), 400, "raw={negative}");
+    assert_eq!(json_body(&negative), json!({"error": "invalid ttl_ms"}));
+    let fractional = fixture
+        .put("/k/bad", &json!({"value": 1, "ttl_ms": 1.5}).to_string())
+        .await;
+    assert_eq!(status(&fractional), 400, "raw={fractional}");
+    assert_eq!(json_body(&fractional), json!({"error": "invalid ttl_ms"}));
 }

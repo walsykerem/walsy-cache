@@ -1,8 +1,473 @@
 #![allow(dead_code)]
 use super::harness::*;
+use super::*;
+
+// Reads exactly one framed response from a keep-alive connection. Bytes that
+// belong to a following response stay in `buffer` for the next call.
+async fn read_response(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> String {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buffer[..end]).into_owned();
+                let length = header(&head, "content-length")
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let total = end + 4 + length;
+                if buffer.len() >= total {
+                    let raw = String::from_utf8_lossy(&buffer[..total]).into_owned();
+                    buffer.drain(..total);
+                    return raw;
+                }
+            }
+            let mut chunk = [0u8; 4096];
+            let count = stream.read(&mut chunk).await.expect("read");
+            assert!(count > 0, "connection closed before a complete response");
+            buffer.extend_from_slice(&chunk[..count]);
+        }
+    })
+    .await
+    .expect("response within the deadline")
+}
+
+async fn expect_eof(stream: &mut TcpStream, buffer: &mut Vec<u8>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut chunk = [0u8; 1024];
+        loop {
+            let count = stream.read(&mut chunk).await.expect("read");
+            if count == 0 {
+                return;
+            }
+            buffer.extend_from_slice(&chunk[..count]);
+        }
+    })
+    .await
+    .expect("connection should close");
+}
+
+async fn connect(fixture: &Fixture) -> TcpStream {
+    TcpStream::connect(fixture.addr).await.unwrap()
+}
 
 #[tokio::test]
-async fn placeholder() {
+async fn head_and_body_in_separate_writes() {
     let fixture = Fixture::plain().await;
-    assert_eq!(status(&fixture.get("/metrics").await), 200);
+    let body = r#"{"value":"split"}"#;
+    let head = format!(
+        "PUT /k/split HTTP/1.1\r\nHost: fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut stream = connect(&fixture).await;
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    stream.write_all(body.as_bytes()).await.unwrap();
+    let mut buffer = Vec::new();
+    let response = read_response(&mut stream, &mut buffer).await;
+    assert_eq!(status(&response), 200);
+    assert_eq!(json_body(&response), json!({ "ok": true }));
+}
+
+#[tokio::test]
+async fn content_length_bounds_pipelined_requests() {
+    let fixture = Fixture::plain().await;
+    let payload = r#"{"value":"ab"}"#;
+    let first = format!(
+        "PUT /k/pipe HTTP/1.1\r\nHost: fixture\r\nContent-Length: {}\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    let second = "GET /k/pipe HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n";
+    let mut stream = connect(&fixture).await;
+    stream
+        .write_all(format!("{first}{second}").as_bytes())
+        .await
+        .unwrap();
+    let mut buffer = Vec::new();
+    let put = read_response(&mut stream, &mut buffer).await;
+    assert_eq!(status(&put), 200);
+    assert!(!body(&put).contains("GET /k/pipe"));
+    let get = read_response(&mut stream, &mut buffer).await;
+    assert_eq!(status(&get), 200);
+    assert_eq!(json_body(&get), json!("ab"));
+}
+
+#[tokio::test]
+async fn keep_alive_answers_two_requests() {
+    let fixture = Fixture::plain().await;
+    let raw = "GET /metrics HTTP/1.1\r\nHost: fixture\r\nConnection: keep-alive\r\n\r\n";
+    let mut stream = connect(&fixture).await;
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    let mut buffer = Vec::new();
+    let first = read_response(&mut stream, &mut buffer).await;
+    assert_eq!(status(&first), 200);
+    assert_eq!(header(&first, "connection"), Some("keep-alive"));
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    let second = read_response(&mut stream, &mut buffer).await;
+    assert_eq!(status(&second), 200);
+    assert_eq!(header(&second, "connection"), Some("keep-alive"));
+}
+
+#[tokio::test]
+async fn connection_close_stops_after_one_response() {
+    let fixture = Fixture::plain().await;
+    let raw = "GET /metrics HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n";
+    let mut stream = connect(&fixture).await;
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    let mut buffer = Vec::new();
+    let response = read_response(&mut stream, &mut buffer).await;
+    assert_eq!(status(&response), 200);
+    assert_eq!(header(&response, "connection"), Some("close"));
+    expect_eof(&mut stream, &mut buffer).await;
+}
+
+#[tokio::test]
+async fn http10_without_keep_alive_closes() {
+    let fixture = Fixture::plain().await;
+    let raw = "GET /metrics HTTP/1.0\r\nHost: fixture\r\n\r\n";
+    let mut stream = connect(&fixture).await;
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    let mut buffer = Vec::new();
+    let response = read_response(&mut stream, &mut buffer).await;
+    assert_eq!(status(&response), 200);
+    assert_eq!(header(&response, "connection"), Some("close"));
+    expect_eof(&mut stream, &mut buffer).await;
+}
+
+#[tokio::test]
+async fn http10_with_keep_alive_reuses_connection() {
+    let fixture = Fixture::plain().await;
+    let raw = "GET /metrics HTTP/1.0\r\nHost: fixture\r\nConnection: keep-alive\r\n\r\n";
+    let mut stream = connect(&fixture).await;
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    let mut buffer = Vec::new();
+    let first = read_response(&mut stream, &mut buffer).await;
+    assert_eq!(header(&first, "connection"), Some("keep-alive"));
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    let second = read_response(&mut stream, &mut buffer).await;
+    assert_eq!(status(&second), 200);
+}
+
+#[tokio::test]
+async fn header_names_case_insensitive_and_values_trimmed() {
+    let fixture = Fixture::plain().await;
+    let body = r#"{"value":7}"#;
+    let raw = format!(
+        "PUT /k/mixed HTTP/1.1\r\nHost: fixture\r\ncontent-length:   {}   \r\nCoNnEcTiOn:   close   \r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let response = fixture.send(&raw).await;
+    assert_eq!(status(&response), 200);
+    assert_eq!(header(&response, "connection"), Some("close"));
+}
+
+#[tokio::test]
+async fn empty_body_put_is_invalid_json() {
+    let fixture = Fixture::plain().await;
+    let response = fixture.put("/k/empty", "").await;
+    assert_eq!(status(&response), 400);
+    assert_eq!(json_body(&response), json!({ "error": "invalid json" }));
+}
+
+#[tokio::test]
+async fn invalid_json_put_is_rejected() {
+    let fixture = Fixture::plain().await;
+    let response = fixture.put("/k/bad", "not json").await;
+    assert_eq!(status(&response), 400);
+    assert_eq!(json_body(&response), json!({ "error": "invalid json" }));
+}
+
+#[tokio::test]
+async fn put_without_value_key_is_rejected() {
+    let fixture = Fixture::plain().await;
+    let response = fixture.put("/k/noval", r#"{"other":1}"#).await;
+    assert_eq!(status(&response), 400);
+    assert_eq!(json_body(&response), json!({ "error": "missing value" }));
+}
+
+#[tokio::test]
+async fn put_with_non_numeric_ttl_is_rejected() {
+    let fixture = Fixture::plain().await;
+    let response = fixture
+        .put("/k/ttl", r#"{"value":1,"ttl_ms":"soon"}"#)
+        .await;
+    assert_eq!(status(&response), 400);
+    assert_eq!(json_body(&response), json!({ "error": "invalid ttl_ms" }));
+}
+
+#[tokio::test]
+async fn trailing_junk_after_json_is_rejected() {
+    let fixture = Fixture::plain().await;
+    let response = fixture.put("/k/junk", r#"{"value":1}garbage"#).await;
+    assert_eq!(status(&response), 400);
+    assert_eq!(json_body(&response), json!({ "error": "invalid json" }));
+}
+
+#[tokio::test]
+async fn empty_key_is_rejected() {
+    let fixture = Fixture::plain().await;
+    let response = fixture.put("/k/", r#"{"value":1}"#).await;
+    assert_eq!(status(&response), 400);
+    assert_eq!(json_body(&response), json!({ "error": "invalid key" }));
+}
+
+#[tokio::test]
+async fn key_of_513_bytes_is_rejected() {
+    let fixture = Fixture::plain().await;
+    let key = "a".repeat(513);
+    let response = fixture.put(&format!("/k/{key}"), r#"{"value":1}"#).await;
+    assert_eq!(status(&response), 400);
+    assert_eq!(json_body(&response), json!({ "error": "invalid key" }));
+}
+
+#[tokio::test]
+async fn key_of_512_bytes_is_accepted() {
+    let fixture = Fixture::plain().await;
+    let key = "a".repeat(512);
+    let path = format!("/k/{key}");
+    let put = fixture.put(&path, r#"{"value":1}"#).await;
+    assert_eq!(status(&put), 200);
+    let get = fixture.get(&path).await;
+    assert_eq!(status(&get), 200);
+    assert_eq!(json_body(&get), json!(1));
+}
+
+#[tokio::test]
+async fn percent_encoded_space_round_trips() {
+    let fixture = Fixture::plain().await;
+    let put = fixture.put("/k/a%20b", r#"{"value":"space"}"#).await;
+    assert_eq!(status(&put), 200);
+    let get = fixture.get("/k/a%20b").await;
+    assert_eq!(json_body(&get), json!("space"));
+}
+
+#[tokio::test]
+async fn percent_encoded_slash_round_trips() {
+    let fixture = Fixture::plain().await;
+    let put = fixture.put("/k/a%2Fb", r#"{"value":"slash"}"#).await;
+    assert_eq!(status(&put), 200);
+    let get = fixture.get("/k/a%2Fb").await;
+    assert_eq!(json_body(&get), json!("slash"));
+}
+
+#[tokio::test]
+async fn percent_encoded_percent_round_trips() {
+    let fixture = Fixture::plain().await;
+    let put = fixture.put("/k/a%25b", r#"{"value":"percent"}"#).await;
+    assert_eq!(status(&put), 200);
+    let get = fixture.get("/k/a%25b").await;
+    assert_eq!(json_body(&get), json!("percent"));
+}
+
+#[tokio::test]
+async fn broken_percent_escapes_are_rejected() {
+    let fixture = Fixture::plain().await;
+    for path in ["/k/%ZZ", "/k/%2"] {
+        let response = fixture.put(path, r#"{"value":1}"#).await;
+        assert_eq!(status(&response), 400, "path {path}");
+        assert_eq!(json_body(&response), json!({ "error": "invalid key" }));
+    }
+}
+
+#[tokio::test]
+async fn plus_stays_a_literal_plus() {
+    let fixture = Fixture::plain().await;
+    let put = fixture.put("/k/a+b", r#"{"value":"plus"}"#).await;
+    assert_eq!(status(&put), 200);
+    let get = fixture.get("/k/a+b").await;
+    assert_eq!(json_body(&get), json!("plus"));
+    let literal = fixture
+        .send(&request("POST", "/", &[], r#"["GET","a+b"]"#))
+        .await;
+    assert_eq!(json_body(&literal), json!({ "result": "plus" }));
+    let spaced = fixture
+        .send(&request("POST", "/", &[], r#"["GET","a b"]"#))
+        .await;
+    assert_eq!(json_body(&spaced), json!({ "result": null }));
+}
+
+#[tokio::test]
+async fn head_matches_get_metadata_without_body() {
+    let fixture = Fixture::plain().await;
+    let put = fixture.put("/k/head", r#"{"value":"meta"}"#).await;
+    assert_eq!(status(&put), 200);
+    let get = fixture.get("/k/head").await;
+    let head = fixture.send(&request("HEAD", "/k/head", &[], "")).await;
+    assert_eq!(status(&head), 200);
+    for name in ["etag", "last-modified", "cache-control", "x-cache"] {
+        assert_eq!(header(&get, name), header(&head, name), "header {name}");
+    }
+    assert_eq!(header(&head, "content-length"), Some("0"));
+    assert_eq!(body(&head), "");
+}
+
+#[tokio::test]
+async fn unknown_route_is_404_json() {
+    let fixture = Fixture::plain().await;
+    let response = fixture.get("/unknown").await;
+    assert_eq!(status(&response), 404);
+    assert_eq!(json_body(&response), json!({ "error": "not found" }));
+}
+
+#[tokio::test]
+async fn wrong_method_on_key_route_is_405_with_allow() {
+    let fixture = Fixture::plain().await;
+    let response = fixture.send(&request("POST", "/k/x", &[], "")).await;
+    assert_eq!(status(&response), 405);
+    assert_eq!(header(&response, "allow"), Some("GET, HEAD, PUT, DELETE"));
+    assert_eq!(
+        json_body(&response),
+        json!({ "error": "method not allowed" })
+    );
+}
+
+#[tokio::test]
+async fn get_on_root_is_405_with_post_allow() {
+    let fixture = Fixture::plain().await;
+    let response = fixture.get("/").await;
+    assert_eq!(status(&response), 405);
+    assert_eq!(header(&response, "allow"), Some("POST"));
+}
+
+#[tokio::test]
+async fn delete_with_body_is_ignored_safely() {
+    let fixture = Fixture::plain().await;
+    let put = fixture.put("/k/gone", r#"{"value":1}"#).await;
+    assert_eq!(status(&put), 200);
+    let response = fixture
+        .send(&request("DELETE", "/k/gone", &[], r#"{"value":2}"#))
+        .await;
+    assert_eq!(status(&response), 204);
+    assert_eq!(body(&response), "");
+    assert_eq!(status(&fixture.get("/k/gone").await), 404);
+}
+
+#[tokio::test]
+async fn command_set_answers_ok() {
+    let fixture = Fixture::plain().await;
+    let response = fixture
+        .send(&request("POST", "/", &[], r#"["SET","k","v"]"#))
+        .await;
+    assert_eq!(status(&response), 200);
+    assert_eq!(json_body(&response), json!({ "result": "OK" }));
+}
+
+#[tokio::test]
+async fn command_batch_returns_one_result_per_command() {
+    let fixture = Fixture::plain().await;
+    let response = fixture
+        .send(&request(
+            "POST",
+            "/",
+            &[],
+            r#"[["SET","a","1"],["GET","a"]]"#,
+        ))
+        .await;
+    assert_eq!(status(&response), 200);
+    assert_eq!(
+        json_body(&response),
+        json!({ "result": [{ "result": "OK" }, { "result": "1" }] })
+    );
+}
+
+#[tokio::test]
+async fn pipeline_endpoint_matches_root_commands() {
+    let fixture = Fixture::plain().await;
+    let response = fixture
+        .send(&request(
+            "POST",
+            "/pipeline",
+            &[],
+            r#"[["SET","b","2"],["GET","b"]]"#,
+        ))
+        .await;
+    assert_eq!(status(&response), 200);
+    assert_eq!(
+        json_body(&response),
+        json!({ "result": [{ "result": "OK" }, { "result": "2" }] })
+    );
+}
+
+#[tokio::test]
+async fn command_malformed_json_is_400() {
+    let fixture = Fixture::plain().await;
+    let response = fixture.send(&request("POST", "/", &[], "not json")).await;
+    assert_eq!(status(&response), 400);
+    assert_eq!(json_body(&response), json!({ "error": "invalid json" }));
+}
+
+#[tokio::test]
+async fn command_set_is_readable_through_rest_with_etag() {
+    let fixture = Fixture::plain().await;
+    let set = fixture
+        .send(&request("POST", "/", &[], r#"["SET","wired","v"]"#))
+        .await;
+    assert_eq!(status(&set), 200);
+    let get = fixture.get("/k/wired").await;
+    assert_eq!(status(&get), 200);
+    assert_eq!(json_body(&get), json!("v"));
+    assert!(header(&get, "etag").is_some());
+}
+
+#[tokio::test]
+async fn command_keys_with_slashes_and_spaces() {
+    let fixture = Fixture::plain().await;
+    let set = fixture
+        .send(&request("POST", "/", &[], r#"["SET","user/1/x","v"]"#))
+        .await;
+    assert_eq!(json_body(&set), json!({ "result": "OK" }));
+    let get = fixture
+        .send(&request("POST", "/", &[], r#"["GET","user/1/x"]"#))
+        .await;
+    assert_eq!(json_body(&get), json!({ "result": "v" }));
+    let rest = fixture.get("/k/user%2F1%2Fx").await;
+    assert_eq!(json_body(&rest), json!("v"));
+
+    let space = fixture
+        .send(&request("POST", "/", &[], r#"["SET","a b","spaced"]"#))
+        .await;
+    assert_eq!(json_body(&space), json!({ "result": "OK" }));
+    assert_eq!(json_body(&fixture.get("/k/a%20b").await), json!("spaced"));
+
+    let del = fixture
+        .send(&request("POST", "/", &[], r#"["DEL","user/1/x"]"#))
+        .await;
+    assert_eq!(json_body(&del), json!({ "result": 1 }));
+    assert_eq!(status(&fixture.get("/k/user%2F1%2Fx").await), 404);
+}
+
+#[tokio::test]
+async fn large_body_round_trips() {
+    let fixture = Fixture::plain().await;
+    let value = "x".repeat(200_000);
+    let body = json!({ "value": value }).to_string();
+    let put = fixture.put("/k/big", &body).await;
+    assert_eq!(status(&put), 200);
+    let get = fixture.get("/k/big").await;
+    assert_eq!(status(&get), 200);
+    assert_eq!(json_body(&get), json!(value));
+}
+
+#[tokio::test]
+async fn oversized_declared_body_is_rejected_quickly() {
+    let fixture = Fixture::plain().await;
+    let raw = "PUT /k/huge HTTP/1.1\r\nHost: fixture\r\nContent-Length: 8388609\r\nConnection: close\r\n\r\n";
+    let response = tokio::time::timeout(Duration::from_secs(10), fixture.send(raw))
+        .await
+        .expect("oversized body must not hang");
+    assert_eq!(status(&response), 413);
+    assert_eq!(
+        json_body(&response),
+        json!({ "error": "payload too large" })
+    );
+}
+
+#[tokio::test]
+async fn chunked_request_does_not_hang() {
+    let fixture = Fixture::plain().await;
+    let raw = "POST / HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+    let response = tokio::time::timeout(Duration::from_secs(10), fixture.send(raw))
+        .await
+        .expect("chunked request must not hang");
+    assert_eq!(status(&response), 400);
+    assert_eq!(json_body(&response), json!({ "error": "invalid json" }));
 }

@@ -834,14 +834,21 @@ fn parse_http_date(text: &str) -> Option<u64> {
     const MONTH: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let parts: Vec<&str> = text.split_whitespace().collect();
-    if parts.len() < 5 {
-        return None;
-    }
-    let day: u32 = parts[0].split(',').next()?.trim_start().parse().ok()?;
-    let month = MONTH.iter().position(|name| name == &parts[1])? as u32 + 1;
-    let year: i64 = parts[2].parse().ok()?;
-    let clock: Vec<u64> = parts[3]
+    let mut parts = text.split_whitespace();
+    let first = parts.next()?;
+    // IMF-fixdate starts with an optional weekday token such as `Thu,`.
+    let (day, month, year, clock) = if first.ends_with(',') {
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?)
+    } else {
+        let month = parts.next()?;
+        let year = parts.next()?;
+        let hour = parts.next()?;
+        (first, month, year, hour)
+    };
+    let day: u32 = day.parse().ok()?;
+    let month = MONTH.iter().position(|name| name == &month)? as u32 + 1;
+    let year: i64 = year.parse().ok()?;
+    let clock: Vec<u64> = clock
         .split(':')
         .map(|part| part.parse().ok())
         .collect::<Option<_>>()?;
@@ -1004,7 +1011,7 @@ fn method_not_allowed(allowed: &str) -> Response {
     response
 }
 
-type Limiter = Arc<Mutex<HashMap<SocketAddr, (Instant, u32)>>>;
+type Limiter = Arc<Mutex<HashMap<std::net::IpAddr, (Instant, u32)>>>;
 
 fn limited(limiter: &Limiter, peer: Option<SocketAddr>, limit: u32) -> bool {
     if limit == 0 {
@@ -1015,7 +1022,7 @@ fn limited(limiter: &Limiter, peer: Option<SocketAddr>, limit: u32) -> bool {
     };
     let mut bucket = limiter.lock().unwrap();
     let now = Instant::now();
-    let entry = bucket.entry(peer).or_insert((now, 0));
+    let entry = bucket.entry(peer.ip()).or_insert((now, 0));
     if now.duration_since(entry.0) >= Duration::from_secs(1) {
         *entry = (now, 0);
     }
@@ -1293,13 +1300,22 @@ fn handle(
     peer: Option<SocketAddr>,
     request: &Request,
 ) -> Response {
-    if let Some(token) = &config.token {
-        let valid = request.header("authorization").is_some_and(|value| {
+    let path = request.path.as_str();
+    let bearer = |wanted: &str| {
+        request.header("authorization").is_some_and(|value| {
             value
                 .strip_prefix("Bearer ")
-                .is_some_and(|given| given == token)
-        });
-        if !valid {
+                .is_some_and(|given| given == wanted)
+        })
+    };
+    // The admin route accepts the admin token even when a general token guards the rest.
+    let admin_ok = path == "/admin/metrics"
+        && config
+            .admin_token
+            .as_ref()
+            .is_some_and(|admin| bearer(admin));
+    if let Some(token) = &config.token {
+        if !admin_ok && !bearer(token) {
             let mut response = Response::json(401, json!({ "error": "unauthorized" }));
             response.header("WWW-Authenticate", "Bearer");
             return response;
@@ -1311,7 +1327,6 @@ fn handle(
         response.header("Retry-After", "1");
         return response;
     }
-    let path = request.path.as_str();
     if path == "/" || path == "/pipeline" {
         return if request.method == "POST" {
             command(store, request)

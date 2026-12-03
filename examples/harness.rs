@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 // Shared harness for the fixture server's integration suites. Every suite file
 // is declared as its own module in `cache_server.rs`, so they all reach `serve`,
 // `Config` and the store types through `super::*`.
@@ -16,7 +17,12 @@ impl Fixture {
         let limiter: Limiter = Arc::new(Mutex::new(HashMap::new()));
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(serve(stream, store.clone(), config.clone(), limiter.clone()));
+                tokio::spawn(serve(
+                    stream,
+                    store.clone(),
+                    config.clone(),
+                    limiter.clone(),
+                ));
             }
         });
         Self { addr }
