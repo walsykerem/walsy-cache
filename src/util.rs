@@ -282,7 +282,11 @@ pub fn to_js_string(value: &Value) -> String {
         Value::String(text) => text.clone(),
         Value::Null => "null".to_owned(),
         Value::Bool(flag) => flag.to_string(),
-        Value::Number(number) => number.to_string(),
+        Value::Number(number) => match (number.as_i64(), number.as_u64()) {
+            (Some(int), _) => int.to_string(),
+            (_, Some(uint)) => uint.to_string(),
+            _ => js_number_to_string(number.as_f64().unwrap_or(0.0)),
+        },
         other => other.to_string(),
     }
 }
@@ -481,6 +485,10 @@ mod tests {
     fn js_string_and_number_match_javascript() {
         assert_eq!(to_js_string(&Value::Null), "null");
         assert_eq!(to_js_string(&json!(12)), "12");
+        assert_eq!(to_js_string(&json!(1.0)), "1");
+        assert_eq!(to_js_string(&json!(1.5)), "1.5");
+        assert_eq!(to_js_string(&json!(1e21)), "1e+21");
+        assert_eq!(to_js_string(&json!(u64::MAX)), "18446744073709551615");
         assert_eq!(to_js_number(&json!("12.5")), json!(12.5));
         assert_eq!(to_js_number(&json!("nope")), Value::Null);
     }

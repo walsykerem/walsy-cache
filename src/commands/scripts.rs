@@ -40,12 +40,28 @@ impl Script {
         Self { source, sha1 }
     }
 
+    /// Creates a handle from an existing digest, without the source text.
+    ///
+    /// [`Script::exec`] cannot fall back to `EVAL` without the source text, so a
+    /// digest-only handle returns the `NOSCRIPT` error unchanged.
+    pub fn from_sha1(sha1: impl Into<String>) -> Self {
+        Self {
+            source: String::new(),
+            sha1: sha1.into(),
+        }
+    }
+
     pub fn source(&self) -> &str {
         &self.source
     }
 
     pub fn sha1(&self) -> &str {
         &self.sha1
+    }
+
+    /// Reports whether a failure can be retried with `EVAL`.
+    fn can_fall_back_to_eval(&self, error: &WalsyError) -> bool {
+        !self.source.is_empty() && error.text().to_lowercase().contains("noscript")
     }
 
     pub async fn eval(
@@ -86,9 +102,7 @@ impl Script {
         let args: Vec<Value> = args.into_iter().collect();
         match self.evalsha(client, keys.clone(), args.clone()).await {
             Ok(value) => Ok(value),
-            Err(error) if error.text().to_lowercase().contains("noscript") => {
-                self.eval(client, keys, args).await
-            }
+            Err(error) if self.can_fall_back_to_eval(&error) => self.eval(client, keys, args).await,
             Err(error) => Err(error),
         }
     }
@@ -113,6 +127,11 @@ pub struct ScriptRO(Script);
 impl ScriptRO {
     pub fn new(source: impl Into<String>) -> Self {
         Self(Script::new(source))
+    }
+
+    /// Creates a handle from an existing digest, without the source text.
+    pub fn from_sha1(sha1: impl Into<String>) -> Self {
+        Self(Script::from_sha1(sha1))
     }
 
     pub fn source(&self) -> &str {
@@ -152,7 +171,7 @@ impl ScriptRO {
         let args: Vec<Value> = args.into_iter().collect();
         match self.evalsha(client, keys.clone(), args.clone()).await {
             Ok(value) => Ok(value),
-            Err(error) if error.text().to_lowercase().contains("noscript") => {
+            Err(error) if self.0.can_fall_back_to_eval(&error) => {
                 self.eval(client, keys, args).await
             }
             Err(error) => Err(error),
@@ -383,5 +402,35 @@ mod tests {
             json!(script_args("FCALL_RO", "f", &[], &[])),
             json!(["FCALL_RO", "f", 0])
         );
+    }
+
+    #[test]
+    fn digest_only_handle_keeps_the_digest_and_skips_the_source() {
+        let script = Script::from_sha1("e0e1f9fabfc9d4800c877a703b823ac0578ff8db");
+        assert_eq!(script.sha1(), "e0e1f9fabfc9d4800c877a703b823ac0578ff8db");
+        assert!(script.source().is_empty());
+        assert_eq!(
+            json!(script_args(
+                "EVALSHA",
+                script.sha1(),
+                &[json!("k")],
+                &[json!("a")]
+            )),
+            json!([
+                "EVALSHA",
+                "e0e1f9fabfc9d4800c877a703b823ac0578ff8db",
+                1,
+                "k",
+                "a"
+            ])
+        );
+    }
+
+    #[test]
+    fn only_handles_with_source_fall_back_to_eval() {
+        let noscript = WalsyError::message("NOSCRIPT No matching script");
+        assert!(Script::new("return 1").can_fall_back_to_eval(&noscript));
+        assert!(!Script::from_sha1("abc").can_fall_back_to_eval(&noscript));
+        assert!(!Script::new("return 1").can_fall_back_to_eval(&WalsyError::message("ERR bad")));
     }
 }

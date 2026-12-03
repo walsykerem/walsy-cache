@@ -110,16 +110,20 @@ fn as_hash(entry: Option<&mut Entry>) -> Result<&mut Map<String, Value>, String>
 }
 
 fn range_bounds(length: usize, start: Value, stop: Value) -> (usize, usize) {
+    let len = length as i64;
     let start = as_int(&start).unwrap_or(0);
     let stop = as_int(&stop).unwrap_or(-1);
     let start = if start < 0 {
-        length as i64 + start
+        (len + start).max(0)
     } else {
         start
+    };
+    let stop = if stop < 0 { len + stop } else { stop };
+    // An empty range when the window is inverted or starts past the end.
+    if start > stop || start >= len {
+        return (0, 0);
     }
-    .max(0) as usize;
-    let stop = if stop < 0 { length as i64 + stop } else { stop }.max(0) as usize;
-    (start.min(length), (stop + 1).min(length))
+    (start as usize, stop.min(len - 1) as usize + 1)
 }
 
 fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
@@ -624,11 +628,32 @@ fn dispatch(store: &Store, args: &[Value]) -> Result<Value, String> {
 }
 
 fn matches(name: &str, pattern: &str) -> bool {
-    match (pattern.strip_prefix('*'), pattern.strip_suffix('*')) {
-        (Some(suffix), _) => name.ends_with(suffix),
-        (_, Some(prefix)) => name.starts_with(prefix),
-        _ => name == pattern,
+    // shortcut: supports '*' and '?' but not '[...]' classes or escapes;
+    // upgrade if key patterns need the full glob syntax.
+    let name = name.as_bytes();
+    let pattern = pattern.as_bytes();
+    let (mut n, mut p) = (0usize, 0usize);
+    let (mut star, mut resume) = (None, 0usize);
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            star = Some(p);
+            resume = n;
+            p += 1;
+        } else if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == name[n]) {
+            n += 1;
+            p += 1;
+        } else if let Some(at) = star {
+            p = at + 1;
+            resume += 1;
+            n = resume;
+        } else {
+            return false;
+        }
     }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
 }
 
 fn run_batch(store: &Store, body: &Value) -> Value {
@@ -710,5 +735,33 @@ async fn main() -> std::io::Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
         tokio::spawn(serve(stream, store.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_bounds_clamps_inverted_and_out_of_range_windows() {
+        let (length, start, stop) = (3usize, json!(1), json!(0));
+        assert_eq!(range_bounds(length, start, stop), (0, 0));
+        assert_eq!(range_bounds(3, json!(5), json!(-100)), (0, 0));
+        assert_eq!(range_bounds(3, json!(0), json!(-1)), (0, 3));
+        assert_eq!(range_bounds(0, json!(0), json!(-1)), (0, 0));
+        assert_eq!(range_bounds(3, json!(-2), json!(9)), (1, 3));
+    }
+
+    #[test]
+    fn matches_handles_wildcards_anywhere() {
+        assert!(matches("user:1", "user:*"));
+        assert!(matches("user:1", "*:1"));
+        assert!(matches("user:1", "u*r:?"));
+        assert!(matches("user:1", "*"));
+        assert!(matches("*", "*?"));
+        assert!(matches("user:1", "user:1"));
+        assert!(!matches("user:1", "user:2"));
+        assert!(!matches("user:1", "u?er:2"));
+        assert!(!matches("user:1", "user:*2"));
     }
 }

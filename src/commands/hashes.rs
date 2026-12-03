@@ -802,4 +802,58 @@ mod tests {
             json!(["HSCAN", "h", "0"])
         );
     }
+
+    #[test]
+    fn hsetex_sends_condition_then_expiration_then_fields() {
+        assert_eq!(
+            json!(hsetex_args(
+                json!("h"),
+                HSetExOptions::fnx().keep_ttl(),
+                &[(json!("f1"), json!("v1")), (json!("f2"), json!(2))]
+            )),
+            json!(["HSETEX", "h", "FNX", "KEEPTTL", "FIELDS", 2, "f1", "v1", "f2", 2])
+        );
+        assert_eq!(
+            json!(hsetex_args(json!("h"), HSetExOptions::fxx().px(500), &[])),
+            json!(["HSETEX", "h", "FXX", "PX", 500, "FIELDS", 0])
+        );
+    }
+
+    #[test]
+    fn hgetex_sends_the_expiration_before_fields() {
+        assert_eq!(
+            json!(hgetex_args(
+                json!("h"),
+                HGetExOptions::default().persist(),
+                &[json!("f1")]
+            )),
+            json!(["HGETEX", "h", "PERSIST", "FIELDS", 1, "f1"])
+        );
+        assert_eq!(
+            json!(hgetex_args(json!("h"), HGetExOptions::exat(1700), &[])),
+            json!(["HGETEX", "h", "EXAT", 1700, "FIELDS", 0])
+        );
+    }
+
+    #[test]
+    fn hash_expire_puts_the_condition_before_the_fields_keyword() {
+        assert_eq!(
+            json!(hash_expire_pipeline_args(
+                "HEXPIRE",
+                json!("h"),
+                json!(30),
+                vec![json!("f1"), json!("f2")],
+                Some("GT".to_owned())
+            )),
+            json!(["HEXPIRE", "h", 30, "GT", "FIELDS", 2, "f1", "f2"])
+        );
+        assert_eq!(
+            json!(hash_fields_pipeline_args(
+                "HTTL",
+                json!("h"),
+                vec![json!("f1")]
+            )),
+            json!(["HTTL", "h", "FIELDS", 1, "f1"])
+        );
+    }
 }

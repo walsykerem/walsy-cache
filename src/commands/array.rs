@@ -631,3 +631,97 @@ impl ArrayNamespace<'_> {
         self.client.arlen(key).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn argrep_keeps_predicates_before_combine_and_flags() {
+        let options = ArGrepOptions {
+            predicates: vec![
+                ArGrepPredicate::Exact(json!("a")),
+                ArGrepPredicate::Re(json!("b.*")),
+            ],
+            combine: Some(ArGrepCombine::Or),
+            no_case: true,
+            with_values: true,
+            limit: Some(5),
+        };
+        assert_eq!(
+            json!(ar_grep_args(json!("k"), json!(0), json!(-1), options)),
+            json!([
+                "ARGREP",
+                "k",
+                0,
+                -1,
+                "EXACT",
+                "a",
+                "RE",
+                "b.*",
+                "OR",
+                "NOCASE",
+                "WITHVALUES",
+                "LIMIT",
+                5
+            ])
+        );
+        assert_eq!(
+            json!(ar_grep_args(
+                json!("k"),
+                json!(0),
+                json!(-1),
+                ArGrepOptions {
+                    predicates: vec![ArGrepPredicate::Glob(json!("x*"))],
+                    combine: None,
+                    no_case: false,
+                    with_values: false,
+                    limit: None,
+                }
+            )),
+            json!(["ARGREP", "k", 0, -1, "GLOB", "x*"])
+        );
+    }
+
+    #[test]
+    fn arscan_and_arlastitems_only_send_their_optional_tail() {
+        assert_eq!(
+            json!(ar_scan_args(json!("k"), json!(0), json!(-1), Some(3))),
+            json!(["ARSCAN", "k", 0, -1, "LIMIT", 3])
+        );
+        assert_eq!(
+            json!(ar_scan_args(json!("k"), json!(0), json!(-1), None)),
+            json!(["ARSCAN", "k", 0, -1])
+        );
+        assert_eq!(
+            json!(ar_last_items_args(json!("k"), 3, true)),
+            json!(["ARLASTITEMS", "k", 3, "REV"])
+        );
+        assert_eq!(
+            json!(ar_last_items_args(json!("k"), 3, false)),
+            json!(["ARLASTITEMS", "k", 3])
+        );
+    }
+
+    #[test]
+    fn arop_match_carries_its_argument() {
+        assert_eq!(
+            json!(ar_op_args(
+                json!("k"),
+                json!(0),
+                json!(2),
+                ArOpOperation::Match(json!("x"))
+            )),
+            json!(["AROP", "k", 0, 2, "MATCH", "x"])
+        );
+        assert_eq!(
+            json!(ar_op_args(
+                json!("k"),
+                json!(0),
+                json!(-1),
+                ArOpOperation::Used
+            )),
+            json!(["AROP", "k", 0, -1, "USED"])
+        );
+    }
+}
