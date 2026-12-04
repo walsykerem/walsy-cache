@@ -6,15 +6,22 @@ rust-version = "1.75"
 description = "Async Walsy client for the walsy HTTP protocol"
 license = "MIT"
 
+[features]
+default = ["native"]
+native = []
+wasm = []
+
 [dependencies]
 async-trait = "0.1"
 base64 = "0.22"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
 thiserror = "2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net", "io-util"] }
 
 [dev-dependencies]
@@ -22,6 +29,10 @@ tokio = { version = "1", features = ["full"] }
 
 [[example]]
 name = "cache_server"
+test = true
+
+[[example]]
+name = "tests_wasm_surface"
 test = true
 
 [profile.release]
