@@ -68,7 +68,9 @@ async fn real_socket_case_insensitive_headers_and_304() {
     assert!(response.header("Content-Length").is_none());
     // The validator from the first response is sent back verbatim.
     let sent = request_rx.recv().await.unwrap();
-    assert!(sent.to_lowercase().contains(&format!("if-none-match: {etag}")));
+    assert!(sent
+        .to_lowercase()
+        .contains(&format!("if-none-match: {etag}")));
 }
 
 #[tokio::test]
@@ -81,7 +83,9 @@ async fn real_socket_sse_pending_cr() {
         let mut buffer = [0u8; 1024];
         let _ = socket.read(&mut buffer).await;
         socket
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
             .await
             .unwrap();
         socket.write_all(b"data: one\r").await.unwrap();
@@ -162,7 +166,9 @@ async fn real_socket_str_bytes_json_surface() {
             let mut buffer = [0u8; 4096];
             let _ = socket.read(&mut buffer).await;
             socket
-                .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await
                 .unwrap();
         }
@@ -175,17 +181,11 @@ async fn real_socket_str_bytes_json_surface() {
     })
     .unwrap();
 
-    let text_response = client
-        .put("/k/text", "value", None)
-        .await
-        .unwrap();
+    let text_response = client.put("/k/text", "value", None).await.unwrap();
     assert_eq!(text_response.status, 201);
 
     let bytes: &[u8] = b"value";
-    let bytes_response = client
-        .put("/k/bytes", bytes, None)
-        .await
-        .unwrap();
+    let bytes_response = client.put("/k/bytes", bytes, None).await.unwrap();
     assert_eq!(bytes_response.status, 201);
 
     let json_response = client

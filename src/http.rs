@@ -461,13 +461,8 @@ impl HttpClient {
         body: B,
         headers: Option<Headers>,
     ) -> Result<HttpResponse, WalsyError> {
-        self.send_http(
-            reqwest::Method::PUT,
-            path,
-            Some(body.into_bytes()),
-            headers,
-        )
-        .await
+        self.send_http(reqwest::Method::PUT, path, Some(body.into_bytes()), headers)
+            .await
     }
 
     async fn send_http(
