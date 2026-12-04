@@ -9,6 +9,8 @@ pub enum WalsyError {
     Url(String),
     /// The response body was not valid JSON.
     Json(String),
+    /// The server answered with a non-success status (304 excepted).
+    Status { code: u16, message: String },
 }
 
 impl WalsyError {
@@ -20,12 +22,13 @@ impl WalsyError {
     pub fn text(&self) -> &str {
         match self {
             Self::Message(m) | Self::Url(m) | Self::Json(m) => m,
+            Self::Status { message, .. } => message,
         }
     }
 
     pub fn name(&self) -> &'static str {
         match self {
-            Self::Message(_) => "WalsyError",
+            Self::Message(_) | Self::Status { .. } => "WalsyError",
             Self::Url(_) => "UrlError",
             Self::Json(_) => "WalsyJSONParseError",
         }
@@ -52,11 +55,31 @@ pub(crate) fn url_error(url: &str) -> WalsyError {
     ))
 }
 
-pub(crate) fn json_parse_error(body: &str) -> WalsyError {
-    let truncated = if body.chars().count() > 200 {
-        format!("{}...", body.chars().take(200).collect::<String>())
+/// Longest server body echoed back in an error; keeps a multi-megabyte
+/// response from becoming part of the caller-visible message.
+const BODY_LIMIT: usize = 200;
+
+fn truncate_body(body: &str) -> String {
+    if body.chars().count() > BODY_LIMIT {
+        format!("{}...", body.chars().take(BODY_LIMIT).collect::<String>())
     } else {
         body.to_owned()
-    };
-    WalsyError::Json(format!("Unable to parse response body: {truncated}"))
+    }
+}
+
+pub(crate) fn status_error(code: u16, body: &str, command: &str) -> WalsyError {
+    WalsyError::Status {
+        code,
+        message: format!(
+            "status {code}: {}, command was: {command}",
+            truncate_body(body)
+        ),
+    }
+}
+
+pub(crate) fn json_parse_error(body: &str) -> WalsyError {
+    WalsyError::Json(format!(
+        "Unable to parse response body: {}",
+        truncate_body(body)
+    ))
 }
