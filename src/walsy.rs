@@ -445,4 +445,26 @@ mod tests {
             vec![serde_json::json!(["GET", "patched"])]
         );
     }
+
+    #[tokio::test]
+    async fn wire_counts_are_deterministic_without_clock() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let options = WalsyOptions {
+            enable_auto_pipelining: false,
+            ..WalsyOptions::default()
+        };
+        let client = Walsy::new(Arc::new(RecordingRequester { seen: seen.clone() }), options);
+        client.get("a").await.unwrap();
+        client.get("b").await.unwrap();
+
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        let args: usize = bodies
+            .iter()
+            .map(|body| body.as_array().map(Vec::len).unwrap_or(0))
+            .sum();
+        assert_eq!(args, 4);
+        let bytes: usize = bodies.iter().map(|body| body.to_string().len()).sum();
+        assert_eq!(bytes, 22);
+    }
 }
