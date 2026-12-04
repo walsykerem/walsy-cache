@@ -49,6 +49,7 @@ impl From<serde_json::Error> for WalsyError {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn url_error(url: &str) -> WalsyError {
     WalsyError::Url(format!(
         "Walsy client was passed an invalid URL. You should pass a URL starting with https. Received: \"{url}\". "
@@ -57,8 +58,10 @@ pub(crate) fn url_error(url: &str) -> WalsyError {
 
 /// Longest server body echoed back in an error; keeps a multi-megabyte
 /// response from becoming part of the caller-visible message.
+#[cfg(not(target_arch = "wasm32"))]
 const BODY_LIMIT: usize = 200;
 
+#[cfg(not(target_arch = "wasm32"))]
 fn truncate_body(body: &str) -> String {
     if body.chars().count() > BODY_LIMIT {
         format!("{}...", body.chars().take(BODY_LIMIT).collect::<String>())
@@ -67,6 +70,7 @@ fn truncate_body(body: &str) -> String {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn status_error(code: u16, body: &str, command: &str) -> WalsyError {
     WalsyError::Status {
         code,
@@ -77,6 +81,7 @@ pub(crate) fn status_error(code: u16, body: &str, command: &str) -> WalsyError {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn json_parse_error(body: &str) -> WalsyError {
     WalsyError::Json(format!(
         "Unable to parse response body: {}",
