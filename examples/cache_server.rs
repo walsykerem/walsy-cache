@@ -1876,11 +1876,39 @@ enum Chunked {
 // RFC 9112 7.1: decode a chunked body that starts at `buffer`. Returns how many
 // bytes it consumed so any pipelined request stays in the buffer. Trailers are
 // parsed only to find the final empty line and are not forwarded.
-// shortcut: each read re-decodes from the start, quadratic on an 8 MB upload; upgrade to incremental state if big chunked bodies matter.
-fn decode_chunked(buffer: &[u8]) -> Chunked {
-    let mut pos = 0;
-    let mut body = Vec::new();
+// Parser state carried across reads so each read only scans newly arrived bytes.
+// `pos` always sits on a committed element boundary (start of a chunk-size line,
+// or start of a trailer line), and `body` holds only fully validated chunk data.
+#[derive(Default)]
+struct ChunkState {
+    pos: usize,
+    body: Vec<u8>,
+    in_trailers: bool,
+}
+
+// Incremental: `state` is advanced only past complete, validated elements, so a
+// NeedMore result can be resumed by calling again with a longer buffer.
+fn decode_chunked(buffer: &[u8], state: &mut ChunkState) -> Chunked {
     loop {
+        let pos = state.pos;
+        if state.in_trailers {
+            // Trailer section: fields until an empty line, ignored.
+            let Some(trailer_end) = find(&buffer[pos..], b"\r\n") else {
+                return if buffer.len() - pos > MAX_HEAD {
+                    Chunked::Bad
+                } else {
+                    Chunked::NeedMore
+                };
+            };
+            state.pos = pos + trailer_end + 2;
+            if trailer_end == 0 {
+                return Chunked::Done {
+                    consumed: state.pos,
+                    body: std::mem::take(&mut state.body),
+                };
+            }
+            continue;
+        }
         let Some(line_end) = find(&buffer[pos..], b"\r\n") else {
             return if buffer.len() - pos > MAX_HEAD {
                 Chunked::Bad
@@ -1897,39 +1925,24 @@ fn decode_chunked(buffer: &[u8]) -> Chunked {
             Some(size) => size,
             None => return Chunked::Bad,
         };
-        pos += line_end + 2;
+        let data_start = pos + line_end + 2;
         if size == 0 {
-            // Trailer section: fields until an empty line, ignored.
-            loop {
-                let Some(trailer_end) = find(&buffer[pos..], b"\r\n") else {
-                    return if buffer.len() - pos > MAX_HEAD {
-                        Chunked::Bad
-                    } else {
-                        Chunked::NeedMore
-                    };
-                };
-                pos += trailer_end + 2;
-                if trailer_end == 0 {
-                    return Chunked::Done {
-                        consumed: pos,
-                        body,
-                    };
-                }
-            }
+            state.pos = data_start;
+            state.in_trailers = true;
+            continue;
         }
-        if body.len().saturating_add(size) > MAX_BODY {
+        if state.body.len().saturating_add(size) > MAX_BODY {
             return Chunked::TooLarge;
         }
-        let end = pos + size;
+        let end = data_start + size;
         if buffer.len() < end + 2 {
             return Chunked::NeedMore;
         }
-        body.extend_from_slice(&buffer[pos..end]);
-        pos = end;
-        if &buffer[pos..pos + 2] != b"\r\n" {
+        if &buffer[end..end + 2] != b"\r\n" {
             return Chunked::Bad;
         }
-        pos += 2;
+        state.body.extend_from_slice(&buffer[data_start..end]);
+        state.pos = end + 2;
     }
 }
 
@@ -2049,8 +2062,9 @@ async fn serve(mut stream: TcpStream, store: Store, config: Arc<Config>, limiter
         }
         let body_start = head_end + terminator;
         let body = if chunked {
+            let mut chunk_state = ChunkState::default();
             loop {
-                match decode_chunked(&buffer[body_start..]) {
+                match decode_chunked(&buffer[body_start..], &mut chunk_state) {
                     Chunked::Done { consumed, body } => {
                         buffer.drain(..body_start + consumed);
                         break body;
