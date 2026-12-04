@@ -35,6 +35,10 @@ test = true
 name = "tests_wasm_surface"
 test = true
 
+[[example]]
+name = "tests_language_matrix"
+test = true
+
 [profile.release]
 opt-level = 3
 lto = "thin"
