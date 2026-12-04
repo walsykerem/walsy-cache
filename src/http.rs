@@ -1,6 +1,47 @@
+//! Wire contract shared by every client of the protocol.
+//!
+//! A command is a `POST` of a JSON array such as `["SET","k","v"]`; a batch is
+//! an array of arrays, answered with one `{"result": ...}` (or `{"error": ...}`)
+//! entry per command. The REST face adds `GET` and `PUT` on `/k/{key}` with a
+//! raw body, `ETag`/`Last-Modified` validators, a `304` whose body is empty,
+//! and `text/event-stream` for subscriptions.
+//!
+//! All request and response header names are case-insensitive, and `Accept`
+//! may carry media-type parameters or a comma-separated list. The same two
+//! requests below are enough to drive the server from any stdlib HTTP client:
+//!
+//! ```text
+//! GET /k/key
+//! If-None-Match: "v1"          -> 200 value bytes | 304 (empty body)
+//!
+//! POST /pipeline
+//! ["GET","key"]                -> 200 {"result": 1}
+//! ```
+//!
+//! Language-neutral client mapping (stdlib only, one request each):
+//!
+//! - Python (`urllib.request`): `urlopen(Request(url, headers={"If-None-Match": etag}))`
+//! - JavaScript (`fetch`): `fetch(url, {headers: {"If-None-Match": etag}})`
+//! - TypeScript (`fetch`, typed): `fetch(url, {headers} as RequestInit)`
+//! - Java (`java.net.http.HttpClient`): `HttpRequest.newBuilder(uri).header("If-None-Match", etag).GET().build()`
+//! - C# (`System.Net.Http`): `new HttpClient().GetAsync(url)` with `DefaultRequestHeaders`
+//! - PHP (`stream_context_create`): `file_get_contents($url, false, $context)`
+//! - Go (`net/http`): `http.NewRequest("GET", url, nil)` then `client.Do(req)`
+//! - Ruby (`net/http`): `Net::HTTP::Get.new(uri).tap { |r| r["If-None-Match"] = etag }`
+//! - Swift (`URLSession`): `URLRequest(url: url)` with `setValue(etag, forHTTPHeaderField:)`
+//! - Kotlin (`java.net.HttpURLConnection`): `connection.setRequestProperty("If-None-Match", etag)`
+//! - C++ (`libcurl`): `curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers)`
+//! - Rust (`reqwest`): `client.get(url).header("If-None-Match", etag).send()`
+//! - Dart (`dart:io`): `HttpClient().getUrl(uri)` then `request.headers.set(...)`
+//! - R (`curl`): `curl::curl_fetch_memory(url, handle = new_handle(httpheader = ...))`
+//! - Scala (`java.net.http.HttpClient`): `HttpRequest.newBuilder(uri).header(...).GET()`
+//!
+//! The JSON body is the same everywhere: a top-level array of commands, with
+//! compound arguments already serialized to JSON text.
+//!
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -10,7 +51,7 @@ use futures_util::StreamExt;
 use serde_json::{Map, Value};
 
 use crate::command::MessageHandler;
-use crate::error::{json_parse_error, url_error, WalsyError};
+use crate::error::{json_parse_error, status_error, url_error, WalsyError};
 
 const MAX_BUFFER_SIZE: usize = 1024 * 1024;
 
@@ -38,6 +79,76 @@ pub struct Request {
 pub struct Response {
     pub result: Option<Value>,
     pub error: Option<String>,
+}
+
+/// A raw HTTP response returned by [`HttpClient::get`] and [`HttpClient::put`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Headers,
+    pub body: String,
+}
+
+impl HttpResponse {
+    /// Looks up a header case-insensitively.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+}
+
+/// A value that can be sent as an HTTP request body without forcing the caller
+/// to allocate a string first.
+pub trait IntoHttpBody {
+    fn into_bytes(self) -> Vec<u8>;
+}
+
+impl IntoHttpBody for &str {
+    fn into_bytes(self) -> Vec<u8> {
+        self.as_bytes().to_vec()
+    }
+}
+
+impl IntoHttpBody for String {
+    fn into_bytes(self) -> Vec<u8> {
+        String::into_bytes(self)
+    }
+}
+
+impl IntoHttpBody for &String {
+    fn into_bytes(self) -> Vec<u8> {
+        self.as_bytes().to_vec()
+    }
+}
+
+impl IntoHttpBody for &[u8] {
+    fn into_bytes(self) -> Vec<u8> {
+        self.to_vec()
+    }
+}
+
+impl IntoHttpBody for Vec<u8> {
+    fn into_bytes(self) -> Vec<u8> {
+        self
+    }
+}
+
+impl IntoHttpBody for serde_json::Value {
+    fn into_bytes(self) -> Vec<u8> {
+        self.to_string().into_bytes()
+    }
+}
+
+impl IntoHttpBody for &serde_json::Value {
+    fn into_bytes(self) -> Vec<u8> {
+        self.to_string().into_bytes()
+    }
 }
 
 /// Anything that can send requests. Implement it to plug in a custom transport.
@@ -236,6 +347,7 @@ pub struct HttpClient {
     response_encoding: ResponseEncoding,
     read_your_writes: AtomicBool,
     has_credentials: bool,
+    credentials_warned: Once,
     sync_token: Arc<Mutex<String>>,
 }
 
@@ -252,6 +364,9 @@ impl HttpClient {
 
         let mut headers: Headers = vec![("Content-Type".into(), "application/json".into())];
         for (key, value) in config.headers {
+            if !is_safe_header_value(&value) {
+                continue;
+            }
             if let Some(existing) = headers
                 .iter_mut()
                 .find(|(name, _)| name.eq_ignore_ascii_case(&key))
@@ -301,6 +416,7 @@ impl HttpClient {
             response_encoding: config.response_encoding,
             read_your_writes: AtomicBool::new(config.read_your_writes),
             has_credentials,
+            credentials_warned: Once::new(),
             sync_token: Arc::new(Mutex::new(String::new())),
         })
     }
@@ -316,6 +432,9 @@ impl HttpClient {
     pub fn set_header(&self, key: impl Into<String>, value: impl Into<String>) {
         let key = key.into();
         let value = value.into();
+        if !is_safe_header_value(&value) {
+            return;
+        }
         let mut headers = self.headers.lock().unwrap();
         if let Some(existing) = headers
             .iter_mut()
@@ -325,6 +444,92 @@ impl HttpClient {
         } else {
             headers.push((key, value));
         }
+    }
+
+    pub async fn get(
+        &self,
+        path: &str,
+        headers: Option<Headers>,
+    ) -> Result<HttpResponse, WalsyError> {
+        self.send_http(reqwest::Method::GET, path, None, headers)
+            .await
+    }
+
+    pub async fn put<B: IntoHttpBody>(
+        &self,
+        path: &str,
+        body: B,
+        headers: Option<Headers>,
+    ) -> Result<HttpResponse, WalsyError> {
+        self.send_http(
+            reqwest::Method::PUT,
+            path,
+            Some(body.into_bytes()),
+            headers,
+        )
+        .await
+    }
+
+    async fn send_http(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+        headers: Option<Headers>,
+    ) -> Result<HttpResponse, WalsyError> {
+        let url = raw_url(&self.base_url, path)?;
+        let mut request_headers = self.headers.lock().unwrap().clone();
+        merge_headers(&mut request_headers, headers.as_deref().unwrap_or(&[]));
+        let mut request = self.client.request(method, &url);
+        if let Some(body) = body {
+            request = request.body(body);
+        }
+        for (key, value) in request_headers {
+            request = request.header(key, value);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| WalsyError::message(error.to_string()))?;
+        self.handle_http_response(response, path).await
+    }
+
+    async fn handle_http_response(
+        &self,
+        response: reqwest::Response,
+        path: &str,
+    ) -> Result<HttpResponse, WalsyError> {
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.as_str().to_owned(),
+                    value.to_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        if status == 304 {
+            return Ok(HttpResponse {
+                status,
+                headers,
+                body: String::new(),
+            });
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| WalsyError::message(error.to_string()))?;
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        if !(200..300).contains(&status) {
+            return Err(status_error(status, &body, path));
+        }
+        Ok(HttpResponse {
+            status,
+            headers,
+            body,
+        })
     }
 }
 
@@ -374,19 +579,46 @@ fn encode_path_segment(segment: &str) -> Result<String, WalsyError> {
     Ok(encoded)
 }
 
-fn merge_headers(base: &Headers, extra: &[(String, String)]) -> Headers {
-    let mut merged = base.clone();
+fn raw_url(base_url: &str, path: &str) -> Result<String, WalsyError> {
+    if path.starts_with("http://") || path.starts_with("https://") {
+        return Ok(path.to_owned());
+    }
+    if base_url.is_empty() {
+        return Ok(path.to_owned());
+    }
+    if path.starts_with('/') {
+        Ok(format!("{base_url}{path}"))
+    } else {
+        Ok(format!("{base_url}/{path}"))
+    }
+}
+
+/// A header value is safe when it contains no ASCII control character except tab,
+/// so CR/LF cannot be used to inject another header.
+fn is_safe_header_value(value: &str) -> bool {
+    !value
+        .bytes()
+        .any(|byte| (byte < 0x20 && byte != b'\t') || byte == 0x7F)
+}
+
+fn merge_headers(base: &mut Headers, extra: &[(String, String)]) {
     for (key, value) in extra {
-        if let Some(existing) = merged
+        if !is_safe_header_value(value) {
+            continue;
+        }
+        if let Some(existing) = base
             .iter_mut()
             .find(|(name, _)| name.eq_ignore_ascii_case(key))
         {
             existing.1 = value.clone();
         } else {
-            merged.push((key.clone(), value.clone()));
+            base.push((key.clone(), value.clone()));
         }
     }
-    merged
+}
+
+fn warn_once<F: FnOnce()>(once: &Once, warn: F) {
+    once.call_once(warn);
 }
 
 fn base64_decode(value: &str) -> String {
@@ -437,7 +669,7 @@ fn decode_response_result(result: Value) -> Value {
 
 fn merge_telemetry_header(headers: &mut Headers, key: &str, value: &str) {
     let value = value.trim();
-    if value.is_empty() {
+    if value.is_empty() || !is_safe_header_value(value) {
         return;
     }
     if let Some(existing) = headers
@@ -475,6 +707,7 @@ async fn read_event_stream(
 ) {
     let mut stream = response.bytes_stream();
     let mut parser = EventStreamParser::default();
+    let mut pending: Vec<u8> = Vec::new();
     while let Some(chunk) = stream.next().await {
         if cancelled
             .as_ref()
@@ -485,7 +718,7 @@ async fn read_event_stream(
         let Ok(bytes) = chunk else {
             break;
         };
-        for message in parser.feed(&String::from_utf8_lossy(&bytes)) {
+        for message in feed_utf8_chunk(&mut parser, &mut pending, &bytes) {
             on_message(message);
         }
         if parser.buffered() > MAX_BUFFER_SIZE {
@@ -493,9 +726,59 @@ async fn read_event_stream(
             break;
         }
     }
+    if !pending.is_empty() {
+        let tail = String::from_utf8_lossy(&pending);
+        for message in parser.feed(&tail) {
+            on_message(message);
+        }
+        pending.clear();
+    }
     if let Some(message) = parser.finish() {
         on_message(message);
     }
+}
+
+/// Decodes a transport chunk while keeping a trailing incomplete UTF-8 sequence
+/// for the next chunk, so a split character never becomes replacement characters.
+fn feed_utf8_chunk(
+    parser: &mut EventStreamParser,
+    pending: &mut Vec<u8>,
+    bytes: &[u8],
+) -> Vec<String> {
+    pending.extend_from_slice(bytes);
+    let ready = utf8_ready_prefix(pending);
+    if ready == 0 {
+        return Vec::new();
+    }
+    // Most chunks are valid UTF-8, so borrow them instead of allocating a copy.
+    let messages = match std::str::from_utf8(&pending[..ready]) {
+        Ok(text) => parser.feed(text),
+        Err(_) => parser.feed(&String::from_utf8_lossy(&pending[..ready])),
+    };
+    pending.drain(..ready);
+    messages
+}
+
+/// Length of the prefix that stops at a complete UTF-8 sequence boundary.
+fn utf8_ready_prefix(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    for back in 1..=3.min(len) {
+        let byte = bytes[len - back];
+        if byte < 0x80 {
+            return len;
+        }
+        if byte & 0xC0 != 0x80 {
+            let need = match byte {
+                0xC2..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF4 => 4,
+                // An invalid lead byte is decoded lossily right away.
+                _ => return len,
+            };
+            return if back < need { len - back } else { len };
+        }
+    }
+    len
 }
 
 /// Incremental parser for the event-stream framing shared by the protocol.
@@ -516,70 +799,108 @@ impl EventStreamParser {
     fn feed(&mut self, chunk: &str) -> Vec<String> {
         self.buffer.push_str(chunk);
         let mut messages = Vec::new();
-        while let Some(index) = self.buffer.find('\n') {
-            let mut line = self.buffer[..index].to_owned();
-            self.buffer.drain(..=index);
-            if let Some(stripped) = line.strip_suffix('\r') {
-                line = stripped.to_owned();
-            }
+        let mut start = 0;
+        let mut index = 0;
+        while index < self.buffer.len() {
+            // SSE allows CR, LF and CRLF; a trailing CR waits for the next chunk
+            // because it may be the first half of a split CRLF pair.
+            let (end, next) = match self.buffer.as_bytes()[index] {
+                b'\n' => (index, index + 1),
+                b'\r' => {
+                    if index + 1 == self.buffer.len() {
+                        break;
+                    }
+                    let next = if self.buffer.as_bytes()[index + 1] == b'\n' {
+                        index + 2
+                    } else {
+                        index + 1
+                    };
+                    (index, next)
+                }
+                _ => {
+                    index += 1;
+                    continue;
+                }
+            };
+            let line = &self.buffer[start..end];
             if line.is_empty() {
-                if let Some(message) = self.take() {
+                if let Some(message) = take_data(&mut self.data) {
                     messages.push(message);
                 }
-                continue;
+            } else {
+                push_field(&mut self.data, line);
             }
-            self.field(&line);
+            index = next;
+            start = next;
+        }
+        if start > 0 {
+            self.buffer.drain(..start);
         }
         messages
     }
 
-    fn field(&mut self, line: &str) {
-        if line.starts_with(':') {
-            return;
-        }
-        let (field, value) = match line.split_once(':') {
-            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
-            None => (line, ""),
-        };
-        if field == "data" {
-            if !self.data.is_empty() {
-                self.data.push('\n');
-            }
-            self.data.push_str(value);
-        }
-    }
-
-    fn take(&mut self) -> Option<String> {
-        if self.data.is_empty() {
-            return None;
-        }
-        Some(std::mem::take(&mut self.data))
-    }
-
     fn finish(&mut self) -> Option<String> {
-        if !self.buffer.is_empty() {
-            let line = std::mem::take(&mut self.buffer);
-            self.field(line.strip_suffix('\r').unwrap_or(&line));
+        // End of stream turns a pending CR into a plain terminator; whatever data
+        // is left is delivered even without the closing blank line.
+        let trailing = self.buffer.strip_suffix('\r').unwrap_or(&self.buffer);
+        if !trailing.is_empty() {
+            push_field(&mut self.data, trailing);
         }
-        self.take()
+        self.buffer.clear();
+        take_data(&mut self.data)
     }
+}
+
+fn push_field(data: &mut String, line: &str) {
+    if line.starts_with(':') {
+        return;
+    }
+    let (field, value) = match line.split_once(':') {
+        Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+        None => (line, ""),
+    };
+    if field == "data" {
+        if !data.is_empty() {
+            data.push('\n');
+        }
+        data.push_str(value);
+    }
+}
+
+fn take_data(data: &mut String) -> Option<String> {
+    if data.is_empty() {
+        None
+    } else {
+        Some(std::mem::take(data))
+    }
+}
+
+/// True when the Accept value names the event-stream media type, ignoring
+/// case, surrounding whitespace and media-type parameters. A comma-separated
+/// list matches if any member does.
+fn accepts_event_stream(value: &str) -> bool {
+    value.split(',').any(|item| {
+        item.split(';')
+            .next()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/event-stream"))
+    })
 }
 
 #[async_trait]
 impl Requester for HttpClient {
     async fn request(&self, req: Request) -> Result<Response, WalsyError> {
-        let mut base_headers = self.headers.lock().unwrap().clone();
+        // One header clone per request: merge and token application write into it in place.
+        let mut request_headers = self.headers.lock().unwrap().clone();
 
         if self.read_your_writes.load(Ordering::Relaxed) {
             let token = self.sync_token.lock().unwrap().clone();
-            apply_sync_token(&mut base_headers, &token);
+            apply_sync_token(&mut request_headers, &token);
         }
+        merge_headers(&mut request_headers, req.headers.as_deref().unwrap_or(&[]));
 
-        let mut request_headers =
-            merge_headers(&base_headers, req.headers.as_deref().unwrap_or(&[]));
         let is_event_stream = request_headers
             .iter()
-            .any(|(key, value)| key.eq_ignore_ascii_case("accept") && value == "text/event-stream");
+            .any(|(key, value)| key.eq_ignore_ascii_case("accept") && accepts_event_stream(value));
 
         let mut url = self.base_url.clone();
         for segment in req.path.as_deref().unwrap_or(&[]) {
@@ -588,9 +909,11 @@ impl Requester for HttpClient {
         }
 
         if !self.has_credentials {
-            eprintln!(
-                "[Walsy] Client was initialized without url or token. Failed to execute command."
-            );
+            warn_once(&self.credentials_warned, || {
+                eprintln!(
+                    "[Walsy] Client was initialized without url or token. Failed to execute command."
+                );
+            });
         }
 
         let body_text = req.body.to_string();
@@ -614,7 +937,9 @@ impl Requester for HttpClient {
 
             match builder.send().await {
                 Ok(response) => {
-                    return self.handle_response(response, &req, is_event_stream).await;
+                    return self
+                        .handle_response(response, &req, &body_text, is_event_stream)
+                        .await;
                 }
                 Err(error) => {
                     if req
@@ -677,24 +1002,28 @@ impl HttpClient {
         &self,
         response: reqwest::Response,
         req: &Request,
+        body_text: &str,
         is_event_stream: bool,
     ) -> Result<Response, WalsyError> {
-        if !response.status().is_success() {
+        let status = response.status();
+        let not_modified = status == reqwest::StatusCode::NOT_MODIFIED;
+
+        if !not_modified && !status.is_success() {
             let raw = response
                 .text()
                 .await
                 .map_err(|error| WalsyError::message(error.to_string()))?;
-            let parsed: Value = serde_json::from_str(&raw).map_err(|_| json_parse_error(&raw))?;
+            // Fall back to the raw body when the error payload is not JSON, so the
+            // status and the server's answer are never discarded.
+            let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
             let server_error = parsed
                 .get("error")
                 .and_then(Value::as_str)
-                .unwrap_or("undefined");
-            return Err(WalsyError::message(format!(
-                "{server_error}, command was: {}",
-                req.body
-            )));
+                .unwrap_or(raw.as_str());
+            return Err(status_error(status.as_u16(), server_error, body_text));
         }
 
+        // A 304 still carries the sync token, so read-your-writes stays coherent.
         if self.read_your_writes.load(Ordering::Relaxed) {
             let token = response
                 .headers()
@@ -703,6 +1032,13 @@ impl HttpClient {
                 .unwrap_or("")
                 .to_owned();
             *self.sync_token.lock().unwrap() = token;
+        }
+
+        if not_modified {
+            return Ok(Response {
+                result: Some(Value::Null),
+                error: None,
+            });
         }
 
         // The SSE path is taken only when a message handler is attached; without one the
@@ -729,16 +1065,20 @@ impl HttpClient {
                 let mapped = items
                     .into_iter()
                     .map(|item| {
+                        let (result, error) = match item {
+                            Value::Object(mut source) => (
+                                source
+                                    .remove("result")
+                                    .map(decode_response_result)
+                                    .unwrap_or(Value::Null),
+                                source.remove("error"),
+                            ),
+                            _ => (Value::Null, None),
+                        };
                         let mut object = Map::new();
-                        object.insert(
-                            "result".into(),
-                            item.get("result")
-                                .cloned()
-                                .map(decode_response_result)
-                                .unwrap_or(Value::Null),
-                        );
-                        if let Some(error) = item.get("error") {
-                            object.insert("error".into(), error.clone());
+                        object.insert("result".into(), result);
+                        if let Some(error) = error {
+                            object.insert("error".into(), error);
                         }
                         Value::Object(object)
                     })
@@ -749,11 +1089,7 @@ impl HttpClient {
                 });
             }
 
-            let result = body.get("result").cloned().map(decode_response_result);
-            let error = body
-                .get("error")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
+            let (result, error) = take_result_and_error(body, true);
             return Ok(Response { result, error });
         }
 
@@ -764,16 +1100,31 @@ impl HttpClient {
             });
         }
 
-        Ok(Response {
-            result: body.get("result").cloned(),
-            error: body
-                .get("error")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-        })
+        let (result, error) = take_result_and_error(body, false);
+        Ok(Response { result, error })
     }
 }
 
+/// Moves the `result` subtree out of the body instead of deep cloning it.
+fn take_result_and_error(body: Value, decode: bool) -> (Option<Value>, Option<String>) {
+    match body {
+        Value::Object(mut map) => {
+            let result = map.remove("result").map(|value| {
+                if decode {
+                    decode_response_result(value)
+                } else {
+                    value
+                }
+            });
+            let error = map.remove("error").and_then(|value| match value {
+                Value::String(text) => Some(text),
+                _ => None,
+            });
+            (result, error)
+        }
+        _ => (None, None),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -802,9 +1153,222 @@ mod tests {
 
     #[test]
     fn request_headers_override_default_content_type() {
-        let base: Headers = vec![("Content-Type".into(), "application/json".into())];
-        let merged = merge_headers(&base, &[("content-type".into(), "text/plain".into())]);
+        let mut merged: Headers = vec![("Content-Type".into(), "application/json".into())];
+        merge_headers(&mut merged, &[("content-type".into(), "text/plain".into())]);
         assert_eq!(merged, vec![("Content-Type".into(), "text/plain".into())]);
+    }
+
+    #[test]
+    fn control_characters_in_header_values_are_dropped() {
+        assert!(is_safe_header_value("plain value"));
+        assert!(is_safe_header_value("tab\tallowed"));
+        assert!(!is_safe_header_value("bad\r\nInjected: 1"));
+        assert!(!is_safe_header_value("nul\u{0}"));
+        assert!(!is_safe_header_value("del\u{7f}"));
+
+        let mut headers: Headers = Vec::new();
+        merge_telemetry_header(&mut headers, "Walsy-Telemetry-Sdk", "a\r\nX-Evil: 1");
+        assert!(headers.is_empty());
+
+        let mut base: Headers = vec![("Content-Type".into(), "application/json".into())];
+        merge_headers(&mut base, &[("X-Bad".into(), "a\r\nX-Evil: 1".into())]);
+        assert_eq!(base.len(), 1);
+    }
+
+    #[test]
+    fn missing_credentials_warning_is_emitted_once() {
+        let once = Once::new();
+        let count = std::sync::atomic::AtomicU32::new(0);
+        for _ in 0..3 {
+            warn_once(&once, || {
+                count.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+    }
+
+    async fn mock_server(response: String) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0_u8; 4096];
+            let _ = socket.read(&mut buffer).await;
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+        format!("http://{address}")
+    }
+
+    fn test_client(base_url: &str) -> HttpClient {
+        HttpClient::new(HttpClientConfig {
+            base_url: base_url.to_owned(),
+            headers: vec![("Authorization".into(), "Bearer test-token".into())],
+            retry: RetryConfig::Disabled,
+            ..HttpClientConfig::default()
+        })
+        .unwrap()
+    }
+
+    fn ping_request() -> Request {
+        Request {
+            body: json!(["PING"]),
+            path: None,
+            headers: None,
+            on_message: None,
+            streaming: false,
+            cancelled: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn not_modified_is_a_null_result_and_refreshes_the_sync_token() {
+        let base_url = mock_server(
+            "HTTP/1.1 304 Not Modified\r\nWalsy-Sync-Token: next-token\r\nConnection: close\r\n\r\n"
+                .to_owned(),
+        )
+        .await;
+        let client = test_client(&base_url);
+
+        let response = client.request(ping_request()).await.unwrap();
+        assert_eq!(response.result, Some(Value::Null));
+        assert!(response.error.is_none());
+        assert_eq!(client.sync_token().as_deref(), Some("next-token"));
+    }
+
+    #[tokio::test]
+    async fn server_error_exposes_the_status_code_and_body() {
+        let body = r#"{"error":"boom"}"#;
+        let base_url = mock_server(format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let client = test_client(&base_url);
+
+        let error = match client.request(ping_request()).await {
+            Ok(_) => panic!("expected an error response"),
+            Err(error) => error,
+        };
+        assert_eq!(error.name(), "WalsyError");
+        match error {
+            WalsyError::Status { code, ref message } => {
+                assert_eq!(code, 500);
+                assert!(message.contains("500"));
+                assert!(message.contains("boom"));
+            }
+            other => panic!("expected a status error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn large_error_body_is_truncated_but_keeps_status_and_message() {
+        let padding = "x".repeat(500_000);
+        let body = format!(r#"{{"error":"boom","padding":"{padding}"}}"#);
+        let base_url = mock_server(format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let client = test_client(&base_url);
+
+        let error = match client.request(ping_request()).await {
+            Ok(_) => panic!("expected an error response"),
+            Err(error) => error,
+        };
+        let WalsyError::Status { code, message } = error else {
+            panic!("expected a status error");
+        };
+        assert_eq!(code, 500);
+        assert!(message.contains("500"), "status kept: {message}");
+        assert!(message.contains("boom"), "server error kept: {message}");
+        assert!(
+            message.chars().count() < 400,
+            "message must not echo the whole body: {} chars",
+            message.chars().count()
+        );
+    }
+
+    #[tokio::test]
+    async fn large_non_json_error_body_is_truncated() {
+        let body = "e".repeat(500_000);
+        let base_url = mock_server(format!(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let client = test_client(&base_url);
+
+        let error = match client.request(ping_request()).await {
+            Ok(_) => panic!("expected an error response"),
+            Err(error) => error,
+        };
+        let message = error.text();
+        assert!(message.contains("502"), "status kept");
+        assert!(
+            message.chars().count() < 400,
+            "message must not echo the whole body: {} chars",
+            message.chars().count()
+        );
+    }
+
+    #[tokio::test]
+    async fn accept_header_variants_take_the_event_stream_path() {
+        for accept in [
+            "text/event-stream; charset=utf-8",
+            "application/json, text/event-stream",
+        ] {
+            let body = "data: hello\n\n";
+            let base_url = mock_server(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ))
+            .await;
+            let client = test_client(&base_url);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let sink = seen.clone();
+            let mut request = ping_request();
+            request.headers = Some(vec![("Accept".into(), accept.into())]);
+            request.on_message = Some(Arc::new(move |message| {
+                sink.lock().unwrap().push(message);
+            }));
+
+            let response = client.request(request).await.unwrap();
+            assert_eq!(response.result, Some(Value::Number(1.into())));
+            for _ in 0..100 {
+                if seen.lock().unwrap().as_slice() == ["hello"] {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                seen.lock().unwrap().as_slice(),
+                ["hello"],
+                "accept {accept:?} must stream"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_event_stream_accept_does_not_stream() {
+        let body = "data: hello\n\n";
+        let base_url = mock_server(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let client = test_client(&base_url);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let mut request = ping_request();
+        request.headers = Some(vec![("Accept".into(), "application/json".into())]);
+        request.on_message = Some(Arc::new(move |message| {
+            sink.lock().unwrap().push(message);
+        }));
+
+        assert!(client.request(request).await.is_err());
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -832,6 +1396,81 @@ mod tests {
         let mut parser = EventStreamParser::default();
         assert!(parser.feed("data: tail").is_empty());
         assert_eq!(parser.finish(), Some("tail".to_owned()));
+        assert_eq!(parser.finish(), None);
+    }
+
+    #[test]
+    fn event_stream_compacts_consumed_bytes() {
+        let mut parser = EventStreamParser::default();
+        assert_eq!(parser.feed("data: a\n\ndata: b"), vec!["a".to_owned()]);
+        assert_eq!(parser.buffered(), "data: b".len());
+        assert_eq!(parser.feed("\n\n"), vec!["b".to_owned()]);
+        assert_eq!(parser.buffered(), 0);
+    }
+
+    #[test]
+    fn event_stream_accepts_crlf_framing() {
+        let mut parser = EventStreamParser::default();
+        assert!(parser.feed("data: one\r").is_empty());
+        assert_eq!(
+            parser.feed("\ndata: two\r\n\r\n"),
+            vec!["one\ntwo".to_owned()]
+        );
+    }
+
+    #[test]
+    fn event_stream_accepts_cr_only_framing() {
+        let mut parser = EventStreamParser::default();
+        assert_eq!(
+            parser.feed("data: one\r\rdata: two\r\r"),
+            vec!["one".to_owned()]
+        );
+        assert_eq!(parser.finish(), Some("two".to_owned()));
+    }
+
+    #[test]
+    fn event_stream_crlf_split_across_chunks() {
+        let mut parser = EventStreamParser::default();
+        assert!(parser.feed("data: one\r").is_empty());
+        assert!(parser.feed("\n\r").is_empty());
+        assert_eq!(parser.feed("\n"), vec!["one".to_owned()]);
+        assert_eq!(parser.buffered(), 0);
+    }
+
+    #[test]
+    fn event_stream_accept_value_is_parsed_leniently() {
+        assert!(accepts_event_stream("text/event-stream"));
+        assert!(accepts_event_stream(" TEXT/Event-Stream ; charset=utf-8"));
+        assert!(accepts_event_stream("application/json, text/event-stream"));
+        assert!(accepts_event_stream("text/event-stream,application/json"));
+        assert!(!accepts_event_stream("application/json"));
+        assert!(!accepts_event_stream("text/event-streaming"));
+        assert!(!accepts_event_stream(""));
+    }
+
+    #[test]
+    fn utf8_ready_prefix_holds_an_incomplete_tail() {
+        assert_eq!(utf8_ready_prefix(b""), 0);
+        assert_eq!(utf8_ready_prefix(b"abc"), 3);
+        assert_eq!(utf8_ready_prefix(b"caf\xC3"), 3);
+        assert_eq!(utf8_ready_prefix(b"caf\xC3\xA9"), 5);
+        assert_eq!(utf8_ready_prefix(b"\xE2\x82"), 0);
+        assert_eq!(utf8_ready_prefix(b"\xE2\x82\xAC"), 3);
+        assert_eq!(utf8_ready_prefix(b"\xF0\x9F\x98"), 0);
+        assert_eq!(utf8_ready_prefix(b"\xF0\x9F\x98\x80"), 4);
+    }
+
+    #[test]
+    fn chunked_multibyte_text_is_not_cut_into_replacement_characters() {
+        let mut parser = EventStreamParser::default();
+        let mut pending = Vec::new();
+        let mut messages = Vec::new();
+        let chunks: [&[u8]; 4] = [b"data: ", b"\xE2", b"\x82", b"\xAC\n\n"];
+        for chunk in chunks {
+            messages.extend(feed_utf8_chunk(&mut parser, &mut pending, chunk));
+        }
+        assert!(pending.is_empty());
+        assert_eq!(messages, vec!["€".to_owned()]);
         assert_eq!(parser.finish(), None);
     }
 
