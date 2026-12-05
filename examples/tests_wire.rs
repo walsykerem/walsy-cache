@@ -631,8 +631,52 @@ async fn malformed_chunked_body_is_400() {
             .expect("malformed chunked body must not hang");
         assert_eq!(status(&response), 400, "raw={response}");
         assert_eq!(json_body(&response), json!({ "error": "bad request" }));
+        assert_eq!(header(&response, "Cache-Control"), Some("no-store"));
         assert_eq!(header(&response, "Connection"), Some("close"));
     }
+}
+
+#[tokio::test]
+async fn chunked_body_decoded_across_separate_reads() {
+    let fixture = Fixture::plain().await;
+    let head = "PUT /k/incremental HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    let mut stream = connect(&fixture).await;
+    stream
+        .write_all(format!("{head}3\r\n{{\"v\r\n").as_bytes())
+        .await
+        .unwrap();
+    stream.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    stream.write_all(b"3\r\nalu\r\n").await.unwrap();
+    stream.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    stream
+        .write_all(b"7\r\ne\":\"a\"}\r\n0\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buffer = Vec::new();
+    let response = read_response(&mut stream, &mut buffer).await;
+    assert_eq!(status(&response), 201, "raw={response}");
+    let get = fixture.get("/k/incremental").await;
+    assert_eq!(json_body(&get), json!("a"));
+}
+
+#[tokio::test]
+async fn fixed_length_premature_eof_is_400() {
+    let fixture = Fixture::plain().await;
+    let raw = "PUT /k/x HTTP/1.1\r\nHost: fixture\r\nContent-Length: 5\r\n\r\nab";
+    let mut stream = connect(&fixture).await;
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut out))
+        .await
+        .expect("premature EOF must answer, not hang")
+        .unwrap();
+    let response = String::from_utf8_lossy(&out).into_owned();
+    assert_eq!(status(&response), 400, "raw={response}");
+    assert_eq!(json_body(&response), json!({ "error": "bad request" }));
+    assert_eq!(header(&response, "Cache-Control"), Some("no-store"));
 }
 
 #[tokio::test]
@@ -840,9 +884,7 @@ async fn http_1_1_requires_exactly_one_host() {
         .await;
     assert_eq!(status(&missing), 400, "raw={missing}");
     let duplicate = fixture
-        .send(
-            "GET /health HTTP/1.1\r\nHost: fixture\r\nHost: other\r\nConnection: close\r\n\r\n",
-        )
+        .send("GET /health HTTP/1.1\r\nHost: fixture\r\nHost: other\r\nConnection: close\r\n\r\n")
         .await;
     assert_eq!(status(&duplicate), 400, "raw={duplicate}");
 }

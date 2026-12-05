@@ -153,7 +153,11 @@ pub struct AutoPipeline {
     state: Mutex<State>,
 }
 
-const MAX_PIPELINE_SIZE: usize = 1000;
+fn claim_flush(state: &mut State) -> bool {
+    let should_flush = !state.flush_scheduled;
+    state.flush_scheduled = true;
+    should_flush
+}
 
 impl AutoPipeline {
     pub fn new(client: Arc<dyn Requester>, options: WalsyOptions) -> Self {
@@ -174,12 +178,7 @@ impl AutoPipeline {
                 &mut state.write
             };
             queue.push(Job { command, respond });
-            if queue.len() >= MAX_PIPELINE_SIZE || !state.flush_scheduled {
-                state.flush_scheduled = true;
-                true
-            } else {
-                false
-            }
+            claim_flush(&mut state)
         };
 
         if spawn {
@@ -265,6 +264,15 @@ mod tests {
                 error: None,
             })
         }
+    }
+
+    #[test]
+    fn flush_is_claimed_once_until_it_runs() {
+        let mut state = State::default();
+        assert!(claim_flush(&mut state));
+        assert!(!claim_flush(&mut state));
+        state.flush_scheduled = false;
+        assert!(claim_flush(&mut state));
     }
 
     #[tokio::test]

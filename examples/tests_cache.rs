@@ -1031,9 +1031,9 @@ async fn truncated_commands_do_not_take_the_store_down() {
     // task while holding the store lock, and poison every later request.
     let fixture = Fixture::plain().await;
     let bare = [
-        "LPUSH", "RPUSH", "LPOP", "RPOP", "HSET", "HMSET", "HDEL", "SADD", "SREM", "ZADD",
-        "ZREM", "SETEX", "INCRBY", "DECRBY", "MSET", "MGET", "DEL", "EXISTS", "HMGET", "SET",
-        "EXPIRE", "PERSIST", "TTL", "GET", "INCR",
+        "LPUSH", "RPUSH", "LPOP", "RPOP", "HSET", "HMSET", "HDEL", "SADD", "SREM", "ZADD", "ZREM",
+        "SETEX", "INCRBY", "DECRBY", "MSET", "MGET", "DEL", "EXISTS", "HMGET", "SET", "EXPIRE",
+        "PERSIST", "TTL", "GET", "INCR",
     ];
     for name in bare {
         let raw = fixture
@@ -1332,9 +1332,7 @@ async fn the_entry_cap_holds_for_one_huge_command() {
 async fn a_flat_command_carries_the_same_argument_budget() {
     let fixture = Fixture::plain().await;
     let oversized = json!(std::iter::once(json!("MSET"))
-        .chain(
-            (0..MAX_BATCH_COMMANDS).flat_map(|index| [json!(format!("k{index}")), json!("v"),])
-        )
+        .chain((0..MAX_BATCH_COMMANDS).flat_map(|index| [json!(format!("k{index}")), json!("v"),]))
         .collect::<Vec<Value>>());
     let raw = fixture
         .send(&request("POST", "/", &[], &oversized.to_string()))
