@@ -1875,63 +1875,73 @@ enum Chunked {
     Bad,
 }
 
-// RFC 9112 7.1: decode a chunked body that starts at `buffer`. Returns how many
-// bytes it consumed so any pipelined request stays in the buffer. Trailers are
-// parsed only to find the final empty line and are not forwarded.
-// shortcut: each read re-decodes from the start, quadratic on an 8 MB upload; upgrade to incremental state if big chunked bodies matter.
-fn decode_chunked(buffer: &[u8]) -> Chunked {
-    let mut pos = 0;
-    let mut body = Vec::new();
-    loop {
-        let Some(line_end) = find(&buffer[pos..], b"\r\n") else {
-            return if buffer.len() - pos > MAX_HEAD {
-                Chunked::Bad
-            } else {
-                Chunked::NeedMore
-            };
-        };
-        let line = &buffer[pos..pos + line_end];
-        let size_part = line
-            .iter()
-            .position(|&byte| byte == b';')
-            .map_or(line, |index| &line[..index]);
-        let size = match parse_chunk_size(size_part) {
-            Some(size) => size,
-            None => return Chunked::Bad,
-        };
-        pos += line_end + 2;
-        if size == 0 {
-            // Trailer section: fields until an empty line, ignored.
-            loop {
-                let Some(trailer_end) = find(&buffer[pos..], b"\r\n") else {
-                    return if buffer.len() - pos > MAX_HEAD {
-                        Chunked::Bad
-                    } else {
-                        Chunked::NeedMore
-                    };
+// RFC 9112 7.1: decode a chunked body that starts at `buffer`. The decoder keeps
+// its cursor and body across reads, so an 8 MB upload is linear, not quadratic.
+struct ChunkedDecoder {
+    pos: usize,
+    body: Vec<u8>,
+}
+
+impl ChunkedDecoder {
+    fn new() -> Self {
+        Self {
+            pos: 0,
+            body: Vec::new(),
+        }
+    }
+
+    fn feed(&mut self, buffer: &[u8]) -> Chunked {
+        loop {
+            let Some(line_end) = find(&buffer[self.pos..], b"\r\n") else {
+                return if buffer.len() - self.pos > MAX_HEAD {
+                    Chunked::Bad
+                } else {
+                    Chunked::NeedMore
                 };
-                pos += trailer_end + 2;
-                if trailer_end == 0 {
-                    return Chunked::Done {
-                        consumed: pos,
-                        body,
+            };
+            let line = &buffer[self.pos..self.pos + line_end];
+            let size_part = line
+                .iter()
+                .position(|&byte| byte == b';')
+                .map_or(line, |index| &line[..index]);
+            let size = match parse_chunk_size(size_part) {
+                Some(size) => size,
+                None => return Chunked::Bad,
+            };
+            self.pos += line_end + 2;
+            if size == 0 {
+                // Trailer section: fields until an empty line, ignored.
+                loop {
+                    let Some(trailer_end) = find(&buffer[self.pos..], b"\r\n") else {
+                        return if buffer.len() - self.pos > MAX_HEAD {
+                            Chunked::Bad
+                        } else {
+                            Chunked::NeedMore
+                        };
                     };
+                    self.pos += trailer_end + 2;
+                    if trailer_end == 0 {
+                        return Chunked::Done {
+                            consumed: self.pos,
+                            body: std::mem::take(&mut self.body),
+                        };
+                    }
                 }
             }
+            if self.body.len().saturating_add(size) > MAX_BODY {
+                return Chunked::TooLarge;
+            }
+            let end = self.pos + size;
+            if buffer.len() < end + 2 {
+                return Chunked::NeedMore;
+            }
+            self.body.extend_from_slice(&buffer[self.pos..end]);
+            self.pos = end;
+            if &buffer[self.pos..self.pos + 2] != b"\r\n" {
+                return Chunked::Bad;
+            }
+            self.pos += 2;
         }
-        if body.len().saturating_add(size) > MAX_BODY {
-            return Chunked::TooLarge;
-        }
-        let end = pos + size;
-        if buffer.len() < end + 2 {
-            return Chunked::NeedMore;
-        }
-        body.extend_from_slice(&buffer[pos..end]);
-        pos = end;
-        if &buffer[pos..pos + 2] != b"\r\n" {
-            return Chunked::Bad;
-        }
-        pos += 2;
     }
 }
 
@@ -2051,8 +2061,9 @@ async fn serve(mut stream: TcpStream, store: Store, config: Arc<Config>, limiter
         }
         let body_start = head_end + terminator;
         let body = if chunked {
+            let mut decoder = ChunkedDecoder::new();
             loop {
-                match decode_chunked(&buffer[body_start..]) {
+                match decoder.feed(&buffer[body_start..]) {
                     Chunked::Done { consumed, body } => {
                         buffer.drain(..body_start + consumed);
                         break body;
@@ -2090,7 +2101,9 @@ async fn serve(mut stream: TcpStream, store: Store, config: Arc<Config>, limiter
         } else {
             while buffer.len() < body_start + length {
                 if !read_into(&mut stream, &mut buffer, Duration::from_secs(30)).await {
-                    return;
+                    let mut response = Response::json(400, json!({ "error": "bad request" }));
+                    response.header("Cache-Control", "no-store");
+                    return reject(&mut stream, &response).await;
                 }
             }
             let body = buffer[body_start..body_start + length].to_vec();

@@ -661,6 +661,49 @@ mod suite {
     }
 
     #[tokio::test]
+    async fn chunked_body_decoded_across_separate_reads() {
+        let fixture = Fixture::plain().await;
+        let head = "PUT /k/incremental HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let mut stream = connect(&fixture).await;
+        stream
+            .write_all(format!("{head}3\r\n{{\"v\r\n").as_bytes())
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        stream.write_all(b"3\r\nalu\r\n").await.unwrap();
+        stream.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        stream
+            .write_all(b"7\r\ne\":\"a\"}\r\n0\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buffer = Vec::new();
+        let response = read_response(&mut stream, &mut buffer).await;
+        assert_eq!(status(&response), 201, "raw={response}");
+        let get = fixture.get("/k/incremental").await;
+        assert_eq!(json_body(&get), json!("a"));
+    }
+
+    #[tokio::test]
+    async fn fixed_length_premature_eof_is_400() {
+        let fixture = Fixture::plain().await;
+        let raw = "PUT /k/x HTTP/1.1\r\nHost: fixture\r\nContent-Length: 5\r\n\r\nab";
+        let mut stream = connect(&fixture).await;
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut out))
+            .await
+            .expect("premature EOF must answer, not hang")
+            .unwrap();
+        let response = String::from_utf8_lossy(&out).into_owned();
+        assert_eq!(status(&response), 400, "raw={response}");
+        assert_eq!(json_body(&response), json!({ "error": "bad request" }));
+        assert_eq!(header(&response, "Cache-Control"), Some("no-store"));
+    }
+
+    #[tokio::test]
     async fn transfer_encoding_with_content_length_is_400() {
         let fixture = Fixture::plain().await;
         let raw = "PUT /k/x HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n";

@@ -9,6 +9,8 @@ fn main() {}
 mod suite {
     use std::collections::HashMap;
     use std::net::SocketAddr;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -118,6 +120,199 @@ mod suite {
 
     fn json_body(raw: &str) -> Value {
         serde_json::from_str(body(raw)).expect("json body")
+    }
+
+    const LANGUAGE_CLIENTS: [(&str, &str); 17] = [
+        ("python", "python.py"),
+        ("javascript", "javascript.js"),
+        ("typescript", "typescript.ts"),
+        ("java", "java.java"),
+        ("csharp", "csharp.cs"),
+        ("php", "php.php"),
+        ("go", "go.go"),
+        ("ruby", "ruby.rb"),
+        ("swift", "swift.swift"),
+        ("kotlin", "kotlin.kt"),
+        ("cpp", "cpp.cpp"),
+        ("rust", "rust.rs"),
+        ("dart", "dart.dart"),
+        ("elixir", "elixir.exs"),
+        ("lua", "lua.lua"),
+        ("r", "r.R"),
+        ("scala", "scala.scala"),
+    ];
+
+    fn tool_exists(tool: &str) -> bool {
+        let Some(paths) = std::env::var_os("PATH") else {
+            return false;
+        };
+        std::env::split_paths(&paths).any(|dir| dir.join(tool).is_file())
+    }
+
+    fn available(language: &str) -> bool {
+        match language {
+            "python" => tool_exists("python3") || tool_exists("python"),
+            "javascript" | "typescript" => tool_exists("node"),
+            "java" => tool_exists("java"),
+            "csharp" => tool_exists("dotnet"),
+            "php" => tool_exists("php"),
+            "go" => tool_exists("go"),
+            "ruby" => tool_exists("ruby"),
+            "swift" => tool_exists("swift"),
+            "kotlin" => tool_exists("kotlin") || tool_exists("kotlinc"),
+            "cpp" => tool_exists("g++") || tool_exists("clang++") || tool_exists("c++"),
+            "rust" => tool_exists("rustc"),
+            "dart" => tool_exists("dart"),
+            "elixir" => tool_exists("elixir"),
+            "lua" => {
+                (tool_exists("lua") || tool_exists("lua5.4") || tool_exists("lua5.3"))
+                    && tool_exists("curl")
+            }
+            "r" => tool_exists("Rscript"),
+            "scala" => tool_exists("scala") || tool_exists("scalac"),
+            _ => false,
+        }
+    }
+
+    fn scratch(language: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("walsy-e2e-{language}"));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn run_snippet(language: &str, path: &Path) -> std::io::Result<std::process::Output> {
+        let scratch = scratch(language);
+        match language {
+            "python" => {
+                let tool = if tool_exists("python3") {
+                    "python3"
+                } else {
+                    "python"
+                };
+                Command::new(tool).arg(path).output()
+            }
+            "javascript" | "typescript" | "elixir" | "swift" | "php" | "ruby" | "java" => {
+                let tool = match language {
+                    "javascript" | "typescript" => "node",
+                    "elixir" => "elixir",
+                    "swift" => "swift",
+                    "php" => "php",
+                    "ruby" => "ruby",
+                    _ => "java",
+                };
+                Command::new(tool).arg(path).output()
+            }
+            "csharp" => Command::new("dotnet").arg("run").arg(path).output(),
+            "go" => Command::new("go").arg("run").arg(path).output(),
+            "dart" => Command::new("dart").arg("run").arg(path).output(),
+            "r" => Command::new("Rscript").arg(path).output(),
+            "lua" => {
+                let tool = if tool_exists("lua") {
+                    "lua"
+                } else if tool_exists("lua5.4") {
+                    "lua5.4"
+                } else {
+                    "lua5.3"
+                };
+                Command::new(tool).arg(path).output()
+            }
+            "kotlin" => {
+                if tool_exists("kotlin") {
+                    Command::new("kotlin").arg(path).output()
+                } else {
+                    let jar = scratch.join("main.jar");
+                    let compiled = Command::new("kotlinc")
+                        .arg(path)
+                        .arg("-include-runtime")
+                        .arg("-d")
+                        .arg(&jar)
+                        .output()?;
+                    if !compiled.status.success() {
+                        return Ok(compiled);
+                    }
+                    Command::new("java").arg("-jar").arg(jar).output()
+                }
+            }
+            "cpp" => {
+                let compiler = if tool_exists("g++") {
+                    "g++"
+                } else if tool_exists("clang++") {
+                    "clang++"
+                } else {
+                    "c++"
+                };
+                let binary = scratch.join("main");
+                let compiled = Command::new(compiler)
+                    .arg("-std=c++17")
+                    .arg(path)
+                    .arg("-o")
+                    .arg(&binary)
+                    .output()?;
+                if !compiled.status.success() {
+                    return Ok(compiled);
+                }
+                Command::new(binary).output()
+            }
+            "rust" => {
+                let binary = scratch.join("main");
+                let compiled = Command::new("rustc")
+                    .arg(path)
+                    .arg("-o")
+                    .arg(&binary)
+                    .output()?;
+                if !compiled.status.success() {
+                    return Ok(compiled);
+                }
+                Command::new(binary).output()
+            }
+            "scala" => {
+                if tool_exists("scala") {
+                    Command::new("scala").arg(path).output()
+                } else {
+                    let classes = scratch.join("classes");
+                    let _ = std::fs::create_dir_all(&classes);
+                    let compiled = Command::new("scalac")
+                        .arg("-d")
+                        .arg(&classes)
+                        .arg(path)
+                        .output()?;
+                    if !compiled.status.success() {
+                        return Ok(compiled);
+                    }
+                    Command::new("scala")
+                        .arg("-cp")
+                        .arg(&classes)
+                        .arg("Main")
+                        .output()
+                }
+            }
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unknown language",
+            )),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn language_clients_against_real_server() {
+        let fixture = Fixture::plain().await;
+        std::env::set_var("WALSY_ADDR", fixture.addr.to_string());
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (language, file) in LANGUAGE_CLIENTS {
+            if !available(language) {
+                eprintln!("skip {language} (tool missing)");
+                continue;
+            }
+            let path = root.join("tests/language_clients").join(file);
+            let output = run_snippet(language, &path)
+                .unwrap_or_else(|error| panic!("{language} could not run: {error}"));
+            if !output.status.success() {
+                eprintln!("{}", String::from_utf8_lossy(&output.stdout));
+                eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+                panic!("{language} failed against the real server");
+            }
+            eprintln!("ok {language} against real server");
+        }
     }
 
     #[tokio::test]

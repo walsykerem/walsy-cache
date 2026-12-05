@@ -388,7 +388,10 @@ impl HttpClient {
         let (retry_attempts, retry_backoff): (u32, Arc<dyn Fn(u32) -> u64 + Send + Sync>) =
             match config.retry {
                 RetryConfig::Disabled => (0, Arc::new(|_| 0)),
-                RetryConfig::Default => (5, Arc::new(|count| ((count as f64).exp() * 50.0) as u64)),
+                RetryConfig::Default => (
+                    5,
+                    Arc::new(|count| (((count as f64).exp() * 50.0) as u64).min(5_000)),
+                ),
                 RetryConfig::Custom { retries, backoff } => (retries, backoff),
             };
 
@@ -716,6 +719,10 @@ async fn read_event_stream(
         for message in feed_utf8_chunk(&mut parser, &mut pending, &bytes) {
             on_message(message);
         }
+        if pending.len() > MAX_BUFFER_SIZE {
+            eprintln!("Stream reading error: Pending buffer exceeded (1MB)");
+            break;
+        }
         if parser.buffered() > MAX_BUFFER_SIZE {
             eprintln!("Stream reading error: Buffer size exceeded (1MB)");
             break;
@@ -1020,13 +1027,13 @@ impl HttpClient {
 
         // A 304 still carries the sync token, so read-your-writes stays coherent.
         if self.read_your_writes.load(Ordering::Relaxed) {
-            let token = response
+            if let Some(token) = response
                 .headers()
                 .get(SYNC_TOKEN_HEADER)
                 .and_then(|value| value.to_str().ok())
-                .unwrap_or("")
-                .to_owned();
-            *self.sync_token.lock().unwrap() = token;
+            {
+                *self.sync_token.lock().unwrap() = token.to_owned();
+            }
         }
 
         if not_modified {
@@ -1036,9 +1043,14 @@ impl HttpClient {
             });
         }
 
-        // The SSE path is taken only when a message handler is attached; without one the
-        // body is parsed like any other response.
-        if is_event_stream {
+        // The SSE path is taken only when a message handler is attached and the server
+        // actually answers with an event stream; otherwise the body is normal JSON.
+        let response_is_event_stream = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(accepts_event_stream);
+        if is_event_stream && response_is_event_stream {
             if let Some(on_message) = req.on_message.clone() {
                 let cancelled = req.cancelled.clone();
                 tokio::spawn(read_event_stream(response, on_message, cancelled));
@@ -1206,6 +1218,14 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn default_retry_backoff_is_capped() {
+        let client = HttpClient::new(HttpClientConfig::default()).unwrap();
+        assert_eq!(client.retry_attempts, 5);
+        assert!((client.retry_backoff)(1) <= 5_000);
+        assert!((client.retry_backoff)(100) <= 5_000);
+    }
+
     fn ping_request() -> Request {
         Request {
             body: json!(["PING"]),
@@ -1230,6 +1250,18 @@ mod tests {
         assert_eq!(response.result, Some(Value::Null));
         assert!(response.error.is_none());
         assert_eq!(client.sync_token().as_deref(), Some("next-token"));
+    }
+
+    #[tokio::test]
+    async fn not_modified_without_sync_token_keeps_the_previous_token() {
+        let base_url =
+            mock_server("HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".to_owned()).await;
+        let client = test_client(&base_url);
+        client.set_sync_token(Some("previous-token".into()));
+
+        let response = client.request(ping_request()).await.unwrap();
+        assert_eq!(response.result, Some(Value::Null));
+        assert_eq!(client.sync_token().as_deref(), Some("previous-token"));
     }
 
     #[tokio::test]
@@ -1343,6 +1375,28 @@ mod tests {
                 "accept {accept:?} must stream"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn event_stream_accept_with_json_response_is_parsed_as_json() {
+        let body = r#"{"result":"ok"}"#;
+        let base_url = mock_server(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let client = test_client(&base_url);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let mut request = ping_request();
+        request.headers = Some(vec![("Accept".into(), "text/event-stream".into())]);
+        request.on_message = Some(Arc::new(move |message| {
+            sink.lock().unwrap().push(message);
+        }));
+
+        let response = client.request(request).await.unwrap();
+        assert_eq!(response.result, Some(Value::String("ok".into())));
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

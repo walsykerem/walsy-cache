@@ -13,7 +13,7 @@ use std::thread;
 #[cfg(test)]
 use std::time::{Duration, Instant};
 
-const SNIPPETS: [(&str, &str); 15] = [
+const SNIPPETS: [(&str, &str); 17] = [
     ("python", "python.py"),
     ("javascript", "javascript.js"),
     ("typescript", "typescript.ts"),
@@ -27,6 +27,8 @@ const SNIPPETS: [(&str, &str); 15] = [
     ("cpp", "cpp.cpp"),
     ("rust", "rust.rs"),
     ("dart", "dart.dart"),
+    ("elixir", "elixir.exs"),
+    ("lua", "lua.lua"),
     ("r", "r.R"),
     ("scala", "scala.scala"),
 ];
@@ -136,7 +138,9 @@ fn handle(store: &Store, stream: &mut TcpStream) {
             }
             None => respond(stream, 404, None, b"{\"error\":\"not found\"}"),
         },
-        _ => respond(stream, 405, None, b"{\"error\":\"method not allowed\"}"),
+        _ => {
+            respond(stream, 405, None, b"{\"error\":\"method not allowed\"}");
+        }
     }
 }
 
@@ -181,6 +185,11 @@ fn available(language: &str) -> bool {
         "cpp" => tool_exists("g++") || tool_exists("clang++") || tool_exists("c++"),
         "rust" => tool_exists("rustc"),
         "dart" => tool_exists("dart"),
+        "elixir" => tool_exists("elixir"),
+        "lua" => {
+            (tool_exists("lua") || tool_exists("lua5.4") || tool_exists("lua5.3"))
+                && tool_exists("curl")
+        }
         "r" => tool_exists("Rscript"),
         "scala" => tool_exists("scala") || tool_exists("scalac"),
         _ => false,
@@ -262,6 +271,17 @@ fn run_snippet(language: &str, path: &Path) -> std::io::Result<Output> {
             Command::new(binary).output()
         }
         "dart" => Command::new("dart").arg("run").arg(path).output(),
+        "elixir" => Command::new("elixir").arg(path).output(),
+        "lua" => {
+            let tool = if tool_exists("lua") {
+                "lua"
+            } else if tool_exists("lua5.4") {
+                "lua5.4"
+            } else {
+                "lua5.3"
+            };
+            Command::new(tool).arg(path).output()
+        }
         "r" => Command::new("Rscript").arg(path).output(),
         "scala" => {
             if tool_exists("scala") {
