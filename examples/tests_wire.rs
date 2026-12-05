@@ -642,12 +642,12 @@ async fn chunked_body_decoded_across_separate_reads() {
     let head = "PUT /k/incremental HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
     let mut stream = connect(&fixture).await;
     stream
-        .write_all(format!("{head}3\r\n{{\"v\r\n").as_bytes())
+        .write_all(format!("{head}3\r\n{{\"").as_bytes())
         .await
         .unwrap();
     stream.flush().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
-    stream.write_all(b"3\r\nalu\r\n").await.unwrap();
+    stream.write_all(b"v\r\n3\r\nalu\r\n").await.unwrap();
     stream.flush().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     stream

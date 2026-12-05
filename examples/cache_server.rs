@@ -1908,9 +1908,9 @@ impl ChunkedDecoder {
                 Some(size) => size,
                 None => return Chunked::Bad,
             };
-            self.pos += line_end + 2;
             if size == 0 {
                 // Trailer section: fields until an empty line, ignored.
+                self.pos += line_end + 2;
                 loop {
                     let Some(trailer_end) = find(&buffer[self.pos..], b"\r\n") else {
                         return if buffer.len() - self.pos > MAX_HEAD {
@@ -1931,16 +1931,16 @@ impl ChunkedDecoder {
             if self.body.len().saturating_add(size) > MAX_BODY {
                 return Chunked::TooLarge;
             }
-            let end = self.pos + size;
+            let data_start = self.pos + line_end + 2;
+            let end = data_start + size;
             if buffer.len() < end + 2 {
                 return Chunked::NeedMore;
             }
-            self.body.extend_from_slice(&buffer[self.pos..end]);
-            self.pos = end;
-            if &buffer[self.pos..self.pos + 2] != b"\r\n" {
+            self.body.extend_from_slice(&buffer[data_start..end]);
+            if &buffer[end..end + 2] != b"\r\n" {
                 return Chunked::Bad;
             }
-            self.pos += 2;
+            self.pos = end + 2;
         }
     }
 }
