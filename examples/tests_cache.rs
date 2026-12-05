@@ -1434,3 +1434,11 @@ async fn delete_expired_key_is_not_found() {
     assert_eq!(status(&raw), 404, "raw={raw}");
     assert_eq!(counter(&fixture.get("/metrics").await, "entries"), 0);
 }
+
+#[test]
+fn fnv_distinguishes_number_representations() {
+    assert_ne!(fnv(&json!(1), 0), fnv(&json!("1"), 0));
+    assert_ne!(fnv(&json!(1), 0), fnv(&json!(1.0), 0));
+    assert_ne!(fnv(&json!(-1), 0), fnv(&json!(1), 0));
+    assert_ne!(fnv(&json!([1, 2]), 0), fnv(&json!([1.0, 2.0]), 0));
+}

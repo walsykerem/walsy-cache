@@ -1066,9 +1066,21 @@ fn hash_value(value: &Value, hash: &mut u64) {
         }
         Value::Number(number) => {
             mix(b"D", hash);
-            let text = number.to_string();
-            mix(&(text.len() as u64).to_le_bytes(), hash);
-            mix(text.as_bytes(), hash);
+            if let Some(n) = number.as_u64() {
+                mix(b"U", hash);
+                mix(&n.to_le_bytes(), hash);
+            } else if let Some(n) = number.as_i64() {
+                mix(b"I", hash);
+                mix(&n.to_le_bytes(), hash);
+            } else if let Some(n) = number.as_f64() {
+                mix(b"F", hash);
+                mix(&n.to_bits().to_le_bytes(), hash);
+            } else {
+                let text = number.to_string();
+                mix(b"T", hash);
+                mix(&(text.len() as u64).to_le_bytes(), hash);
+                mix(text.as_bytes(), hash);
+            }
         }
         Value::String(text) => {
             mix(b"S", hash);

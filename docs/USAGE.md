@@ -155,6 +155,35 @@ wall-clock verdict is used. System One approved this table as factual with
 (request id `9273992d-7ade-47f0-b8ce-e0060e608aa0`). The table does **not**
 support a "walsy-cache is faster than native" claim.
 
+## Bottleneck evidence
+
+REA with Ghidra 12.2 inspected the locally built `cache_server` release example
+(sha256 `c0b61e7844f0f61affeafd3a4e903dbd7e21b1fedc4872df7f2277056d043d79`).
+String-search evidence `ev_efbcc399ddb1655249b49f45e2e383d4789c561d590ec9707196abba8ff621bb`
+matched `Cache-Control`, `ETag`, `EXPIRED`, `STALE`, `ttl_ms`, `If-None-Match`,
+`max-stale`; procedure evidence `ev_3819a24b93581d25ca1784bd84793e6f884b50f62ead83ec377e2b930db30933`
+listed 131 procedures. `hash_value` at `0x100003f4c` was verified with evidence
+`ev_dfb21362719a934df3549ee85b5d6efafcd4669812742f211eaa4db1dcee7dd0` and
+decompiled with `ev_0cf5ca906a3a592635d75148ee568700c76fc2797b00c19cb269e3f5a407d55d`:
+FNV-1a multiply `0x100000001b3`, recursive hashing and `serde_json::Number`
+`Display` allocation plus `_free`.
+
+| Bottleneck | Numeric evidence | Verdict |
+| --- | --- | --- |
+| Lock contention | `perf-logs/lock_summary.md`: mutex-wait 4.45%, 2.53%, 1.55%, 0% (c=1), PUT 2.87%; `ab` 200000 requests, 0 failed; GET c=32 50,951.44/72,979.22/74,809.00 ops/s | 4.45% < 5% hard gate; no app lock fix |
+| Other logs | `perf-logs/other_logs_summary.md`: `__psynch_mutexwait` 0.77%/0.44%/0.07% under tokio park; malloc 0.70%/0.59%/0.25%; `serde_json::ser::format_escaped_str` 9/25861 = 0.03% | All <1%; no new server bottleneck |
+| Allocation | `perf-logs/alloc_summary.md`: server broad alloc 0.4020%/0.7802%, direct malloc 0.3084%/0.5920%; only p99 anomaly 20,815.416 µs/op = 29.00× across differing runs | No attributable regression; cross-run anomaly not a pushable finding |
+| Serialization | `perf-logs/ser_summary.md`: native seq 6,231.41 ops/s, client seq 7,087.30, client_batch seq 178,326.20; max spread 2.63× < 10× | No function-level CPU share; no hard-gate breach |
+| Cold miss | `perf-logs/cold.log`: `hash_value` 54.55% active CPU (6/11), 0.0078% of all process samples (6/77,273), ~100 µs/op; cold GET mean 1,045.9 µs vs warm 534.8 µs, 62.66 vs 122.55 MB/s on 65,536-byte payload | >5% active share; fix approved by System One |
+| Hash fix A/B | `perf-logs/hash_ab.sh`: `Number::fmt::Display` under hash 50/93 → 0/0 samples (0.0262%/0.0488% → 0%); `hash_value` 178/320 → 107/103 (0.0933%/0.1680% → 0.0565%/0.0544%); `_malloc` 105/149 → 68/64 (0.0550%/0.0782% → 0.0359%/0.0338%) | Allocation/Display path removed; sample-weighted improvement |
+| End-to-end noise | cold mean baseline 835.255/1,726.12 µs vs fixed 1,166.345/1,840.56 µs; client/network dominated | No speed claim from wall-clock |
+
+System One approved keeping the fix with `keep_fix=keep` confidence 0.9620 and
+`evidence=sufficient` confidence 0.8581 (request id
+`73d5bbdf-50df-451a-bc54-b236cbf28fd2`). All tests stayed green. This table
+reports samples and normalized units only; it does not claim walsy-cache is
+faster than native.
+
 ## Grepika low+ audit
 
 ```text
@@ -164,9 +193,9 @@ tools.grepika.search({query: "TODO|FIXME|HACK|XXX", mode: "grep"})
 tools.grepika.search({query: "known[- ]gap|not implemented|unsupported", mode: "grep"})
 ```
 
-Final main-tree index: 67 files, 103159 trigrams, 2.0 MB.
+Final main-tree index: 69 files, 108005 trigrams, 2.1 MB.
 `TODO|FIXME|HACK|unimplemented|XXX`: 0 real hits; the only match is this guide's
-own grep command at `docs/USAGE.md:153`. `Next.js|Cloudflare|Bun|Deno|FastAPI|
+own grep command at `docs/USAGE.md:192`. `Next.js|Cloudflare|Bun|Deno|FastAPI|
 Spring|Laravel|Rails` hits are all intended adapter/docs references, including
 explicit `framework-shaped-only: NOT executed locally` markers in
 `tests/language_clients/spring_boot.java:1`, `laravel.php:3`, `rails.rb:1`.
@@ -175,5 +204,5 @@ adapters. No low+ blocker found in e2e scripts, adapters or docs.
 
 ## Notes
 
-`REA skipped: no binary artifact in repo` — `target/` contains only local
-build output, not a shipped artifact.
+No shipped binary artifact exists in the repo. REA/Ghidra 12.2 was used on a
+locally built release example; evidence hashes are recorded above.
