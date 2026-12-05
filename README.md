@@ -1,5 +1,8 @@
 # walsy-cache
 
+Full usage guide, e2e inventory, benchmark method and results:
+[docs/USAGE.md](docs/USAGE.md).
+
 ## Install
 
 ```toml
@@ -63,7 +66,8 @@ allows serving a stale value when the request permits `max-stale`, and
 The REST face follows RFC 9110/9111 for conditional requests: strong `ETag` and
 `Last-Modified` are derived from the stored value, `If-None-Match`,
 `If-Modified-Since`, `If-Match` and `If-Unmodified-Since` are evaluated before
-the response is built, and range requests are honoured. Framing is strict:
+the response is built. HTTP `Range` is not implemented; full representations are
+returned. Framing is strict:
 `Content-Length` must be present and single, `Transfer-Encoding: chunked` is
 decoded, `obs-fold` lines and duplicate `Host` fields are rejected, and
 pipelined requests on one connection keep their order.

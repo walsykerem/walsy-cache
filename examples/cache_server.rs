@@ -1161,7 +1161,7 @@ fn parse_request(head: &str, body: Vec<u8>) -> Option<Request> {
         Some((path, query)) => (if path.is_empty() { "/" } else { path }, query),
         None => (target.as_str(), ""),
     };
-    let mut headers = Vec::new();
+    let mut headers: Vec<(String, String)> = Vec::new();
     for line in lines {
         // RFC 9112 5.2: a line starting with SP/HTAB is obs-fold, which must be
         // rejected rather than silently treated as a new field.
@@ -1169,11 +1169,21 @@ fn parse_request(head: &str, body: Vec<u8>) -> Option<Request> {
             return None;
         }
         let (name, value) = line.split_once(':')?;
-        let name = name.trim();
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
         if name.is_empty() || name.bytes().any(|byte| byte.is_ascii_whitespace()) {
             return None;
         }
-        headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
+        // RFC 9110 5.2: list-based fields can be split across field lines;
+        // combine them so every conditional/cache directive stays visible.
+        if matches!(name.as_str(), "cache-control" | "if-match" | "if-none-match") {
+            if let Some((_, previous)) = headers.iter_mut().find(|(field, _)| *field == name) {
+                previous.push(',');
+                previous.push_str(value);
+                continue;
+            }
+        }
+        headers.push((name, value.to_owned()));
     }
     let hosts = headers.iter().filter(|(name, _)| name == "host").count();
     // RFC 9112 3.2: HTTP/1.1 requires exactly one Host field.
@@ -1529,7 +1539,7 @@ fn put(store: &Store, name: &str, request: &Request, config: &Config) -> Respons
     touch(&mut state, name);
     evict(&mut state, config.max_entries);
     drop(state);
-    let max_age = ttl_ms.map_or(0, |ms| ms.div_ceil(1000));
+    let max_age = ttl_ms.map_or(0, |ms| ms / 1000);
     let status = if existing { 200 } else { 201 };
     let mut response = Response::json(status, json!({ "ok": true }));
     if !existing {
@@ -1602,7 +1612,7 @@ fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> R
     let max_age = if fresh {
         expires.map_or(0, |at| {
             let rem = at.saturating_duration_since(now);
-            rem.as_secs() + u64::from(rem.subsec_nanos() > 0)
+            rem.as_secs()
         })
     } else {
         0
@@ -1617,9 +1627,13 @@ fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> R
             .and_then(parse_http_date)
             .is_some_and(|at| meta.modified != 0 && meta.modified <= at),
     };
-    if fresh && conditional {
-        state.metrics.not_modified += 1;
+    if fresh {
         state.metrics.hits += 1;
+    } else {
+        state.metrics.stale += 1;
+    }
+    if conditional {
+        state.metrics.not_modified += 1;
         let mut response = Response::new(304);
         response
             .header("ETag", &meta.etag)
@@ -1632,11 +1646,6 @@ fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> R
         }
         return response;
     }
-    if fresh {
-        state.metrics.hits += 1;
-    } else {
-        state.metrics.stale += 1;
-    }
     let mut response = Response::new(200);
     response
         .header("ETag", &meta.etag)
@@ -1646,9 +1655,6 @@ fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> R
         response
             .header("Last-Modified", &http_date(meta.modified))
             .header("Age", &age.to_string());
-    }
-    if !fresh {
-        response.header("Warning", "110 - \"Response is Stale\"");
     }
     drop(state);
     let text = value.to_string();
@@ -1687,9 +1693,10 @@ fn delete(store: &Store, name: &str, request: &Request) -> Response {
             return precondition_failed();
         }
     }
-    let removed = state.map.remove(name).is_some();
+    let present = state.map.remove(name).is_some();
     state.meta.remove(name);
     state.recency.remove(name);
+    let removed = existing && present;
     if removed {
         let mut response = Response::new(204);
         response.header("Cache-Control", "no-store");

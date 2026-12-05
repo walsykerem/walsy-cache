@@ -3,7 +3,7 @@ send_request <- function(method, path, headers = list(), body = NULL) {
   parts <- strsplit(addr, ":", fixed = TRUE)[[1]]
   host <- parts[1]
   num <- as.integer(parts[2])
-  con <- socketConnection(host, num, open = "r+", timeout = 5)
+  con <- socketConnection(host, num, open = "r+b", timeout = 5)
   lines <- c(
     paste(method, path, "HTTP/1.1"),
     "Host: local",

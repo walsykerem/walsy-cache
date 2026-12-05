@@ -40,6 +40,9 @@ test = true
 name = "tests_language_matrix"
 test = true
 
+[[example]]
+name = "bench_client"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

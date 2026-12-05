@@ -81,8 +81,8 @@ async fn correctness(client: &Walsy) -> Tally {
     tally
 }
 
-fn milliseconds(start: Instant) -> f64 {
-    start.elapsed().as_secs_f64() * 1000.0
+fn microseconds(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1_000_000.0
 }
 
 fn percentile(sorted: &[f64], fraction: f64) -> f64 {
@@ -93,10 +93,10 @@ fn stats(durations: &mut [f64], ops: usize, elapsed: f64) -> Value {
     durations.sort_by(|left, right| left.partial_cmp(right).unwrap());
     let mean = durations.iter().sum::<f64>() / durations.len() as f64;
     json!({
-        "seq_ops_per_s": ops as f64 / elapsed,
-        "seq_mean_ms": mean,
-        "seq_p50_ms": percentile(durations, 0.5),
-        "seq_p99_ms": percentile(durations, 0.99),
+        "ops_per_s": ops as f64 / elapsed,
+        "mean_us_per_op": mean,
+        "p50_us_per_op": percentile(durations, 0.5),
+        "p99_us_per_op": percentile(durations, 0.99),
     })
 }
 
@@ -127,26 +127,26 @@ async fn client_sequential(client: &Walsy) -> Result<Value, Box<dyn std::error::
         client
             .set(format!("bench:{index}"), json!(index), Default::default())
             .await?;
-        durations.push(milliseconds(tick));
+        durations.push(microseconds(tick));
 
         let tick = Instant::now();
         let read = client.get(format!("bench:{index}")).await?;
-        durations.push(milliseconds(tick));
+        durations.push(microseconds(tick));
         assert_eq!(read, json!(index));
 
         let tick = Instant::now();
         client.incr("counter").await?;
-        durations.push(milliseconds(tick));
+        durations.push(microseconds(tick));
 
         let tick = Instant::now();
         client
             .hset(format!("h:{index}"), [("f", json!(index))])
             .await?;
-        durations.push(milliseconds(tick));
+        durations.push(microseconds(tick));
 
         let tick = Instant::now();
         let read = client.hget(format!("h:{index}"), "f").await?;
-        durations.push(milliseconds(tick));
+        durations.push(microseconds(tick));
         assert_eq!(read, json!(index));
     }
     Ok(stats(
@@ -165,7 +165,7 @@ async fn batch_sequential(client: &Walsy) -> Result<Value, Box<dyn std::error::E
             .map(|step| batch_call(client, step))
             .collect();
         let results = join_all(calls).await;
-        durations.push(milliseconds(tick));
+        durations.push(microseconds(tick));
         for (step, result) in results.into_iter().enumerate() {
             let value = result?;
             if step % 5 == 1 || step % 5 == 4 {
@@ -248,24 +248,24 @@ async fn native_sequential(http: &reqwest::Client) -> Result<Value, Box<dyn std:
     for index in 0..SEQ {
         let tick = Instant::now();
         raw_call(http, json!(["SET", format!("bench:{index}"), index])).await?;
-        durations.push(milliseconds(tick));
+        durations.push(microseconds(tick));
 
         let tick = Instant::now();
         let read = raw_call(http, json!(["GET", format!("bench:{index}")])).await?;
-        durations.push(milliseconds(tick));
+        durations.push(microseconds(tick));
         assert_eq!(read, json!(index.to_string()));
 
         let tick = Instant::now();
         raw_call(http, json!(["INCR", "counter"])).await?;
-        durations.push(milliseconds(tick));
+        durations.push(microseconds(tick));
 
         let tick = Instant::now();
         raw_call(http, json!(["HSET", format!("h:{index}"), "f", index])).await?;
-        durations.push(milliseconds(tick));
+        durations.push(microseconds(tick));
 
         let tick = Instant::now();
         let read = raw_call(http, json!(["HGET", format!("h:{index}"), "f"])).await?;
-        durations.push(milliseconds(tick));
+        durations.push(microseconds(tick));
         assert_eq!(read, json!(index));
     }
     Ok(stats(

@@ -122,12 +122,18 @@ mod suite {
         serde_json::from_str(body(raw)).expect("json body")
     }
 
-    const LANGUAGE_CLIENTS: [(&str, &str); 17] = [
+    const LANGUAGE_CLIENTS: [(&str, &str); 23] = [
         ("python", "python.py"),
+        ("fastapi", "fastapi_client.py"),
         ("javascript", "javascript.js"),
         ("typescript", "typescript.ts"),
+        ("nextjs", "nextjs.js"),
+        ("cloudflare_workers", "cloudflare_workers.js"),
+        ("bun", "bun.js"),
+        ("deno", "deno.js"),
         ("java", "java.java"),
         ("csharp", "csharp.cs"),
+        ("dotnet_minimal_api", "dotnet_minimal_api.cs"),
         ("php", "php.php"),
         ("go", "go.go"),
         ("ruby", "ruby.rb"),
@@ -151,15 +157,18 @@ mod suite {
 
     fn available(language: &str) -> bool {
         match language {
-            "python" => tool_exists("python3") || tool_exists("python"),
-            "javascript" | "typescript" => tool_exists("node"),
+            "python" | "fastapi" => tool_exists("python3") || tool_exists("python"),
+            "javascript" | "typescript" | "nextjs" | "cloudflare_workers" => tool_exists("node"),
+            "bun" => tool_exists("bun") || tool_exists("node"),
+            "deno" => tool_exists("deno") || tool_exists("bun"),
             "java" => tool_exists("java"),
             "csharp" => tool_exists("dotnet"),
+            "dotnet_minimal_api" => tool_exists("dotnet"),
             "php" => tool_exists("php"),
             "go" => tool_exists("go"),
             "ruby" => tool_exists("ruby"),
             "swift" => tool_exists("swift"),
-            "kotlin" => tool_exists("kotlin") || tool_exists("kotlinc"),
+            "kotlin" => tool_exists("kotlinc"),
             "cpp" => tool_exists("g++") || tool_exists("clang++") || tool_exists("c++"),
             "rust" => tool_exists("rustc"),
             "dart" => tool_exists("dart"),
@@ -183,13 +192,43 @@ mod suite {
     fn run_snippet(language: &str, path: &Path) -> std::io::Result<std::process::Output> {
         let scratch = scratch(language);
         match language {
-            "python" => {
+            "python" | "fastapi" => {
                 let tool = if tool_exists("python3") {
                     "python3"
                 } else {
                     "python"
                 };
                 Command::new(tool).arg(path).output()
+            }
+            "nextjs" => {
+                let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                let script = format!(
+                    "import('file://{}').then(m => m.check()).catch(e => {{ console.error(e); process.exitCode = 1; }})",
+                    abs.display()
+                );
+                Command::new("node").arg("--input-type=module").arg("-e").arg(script).output()
+            }
+            "cloudflare_workers" => {
+                let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                let script = format!(
+                    "import('file://{}').then(m => m.default.fetch(new Request('http://localhost/'), process.env, {{}})).then(r => {{ if (!r.ok) process.exitCode = 1; }}).catch(e => {{ console.error(e); process.exitCode = 1; }})",
+                    abs.display()
+                );
+                Command::new("node").arg("--input-type=module").arg("-e").arg(script).output()
+            }
+            "bun" => {
+                if tool_exists("bun") {
+                    Command::new("bun").arg(path).output()
+                } else {
+                    Command::new("node").arg(path).output()
+                }
+            }
+            "deno" => {
+                if tool_exists("deno") {
+                    Command::new("deno").arg("run").arg("--allow-net").arg("--allow-env").arg(path).output()
+                } else {
+                    Command::new("bun").arg(path).output()
+                }
             }
             "javascript" | "typescript" | "elixir" | "swift" | "php" | "ruby" | "java" => {
                 let tool = match language {
@@ -203,6 +242,7 @@ mod suite {
                 Command::new(tool).arg(path).output()
             }
             "csharp" => Command::new("dotnet").arg("run").arg(path).output(),
+            "dotnet_minimal_api" => Command::new("dotnet").arg("run").arg(path).output(),
             "go" => Command::new("go").arg("run").arg(path).output(),
             "dart" => Command::new("dart").arg("run").arg(path).output(),
             "r" => Command::new("Rscript").arg(path).output(),
@@ -217,21 +257,17 @@ mod suite {
                 Command::new(tool).arg(path).output()
             }
             "kotlin" => {
-                if tool_exists("kotlin") {
-                    Command::new("kotlin").arg(path).output()
-                } else {
-                    let jar = scratch.join("main.jar");
-                    let compiled = Command::new("kotlinc")
-                        .arg(path)
-                        .arg("-include-runtime")
-                        .arg("-d")
-                        .arg(&jar)
-                        .output()?;
-                    if !compiled.status.success() {
-                        return Ok(compiled);
-                    }
-                    Command::new("java").arg("-jar").arg(jar).output()
+                let jar = scratch.join("main.jar");
+                let compiled = Command::new("kotlinc")
+                    .arg(path)
+                    .arg("-include-runtime")
+                    .arg("-d")
+                    .arg(&jar)
+                    .output()?;
+                if !compiled.status.success() {
+                    return Ok(compiled);
                 }
+                Command::new("java").arg("-jar").arg(jar).output()
             }
             "cpp" => {
                 let compiler = if tool_exists("g++") {

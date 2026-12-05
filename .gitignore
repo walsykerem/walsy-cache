@@ -1,2 +1,7 @@
 /target
 .DS_Store
+/.bsp/
+/.scala-build/
+/tests/language_clients/.bsp/
+/tests/language_clients/.scala-build/
+/tests/language_clients/__pycache__/

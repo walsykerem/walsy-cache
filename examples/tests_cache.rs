@@ -42,8 +42,8 @@ async fn put_returns_ok_and_validators() {
     );
     assert_eq!(
         header(&raw, "Cache-Control"),
-        Some("max-age=2"),
-        "1500ms must round up to 2, raw={raw}"
+        Some("max-age=1"),
+        "1500ms must not overstate freshness, raw={raw}"
     );
 }
 
@@ -59,14 +59,14 @@ async fn put_without_ttl_reports_zero_max_age() {
 }
 
 #[tokio::test]
-async fn put_max_age_rounds_up_any_partial_second() {
+async fn put_max_age_never_overstates_partial_seconds() {
     let fixture = Fixture::plain().await;
     let one = fixture.put("/k/one", &value_body(json!(1), Some(1))).await;
-    assert_eq!(header(&one, "Cache-Control"), Some("max-age=1"));
+    assert_eq!(header(&one, "Cache-Control"), Some("max-age=0"));
     let two = fixture
         .put("/k/two", &value_body(json!(2), Some(1200)))
         .await;
-    assert_eq!(header(&two, "Cache-Control"), Some("max-age=2"));
+    assert_eq!(header(&two, "Cache-Control"), Some("max-age=1"));
     let exact = fixture
         .put("/k/exact", &value_body(json!(3), Some(4000)))
         .await;
@@ -89,8 +89,8 @@ async fn get_hit_returns_value_and_validators() {
     assert_eq!(header(&raw, "Last-Modified"), Some(last.as_str()));
     assert_eq!(
         header(&raw, "Cache-Control"),
-        Some("max-age=3"),
-        "remaining lifetime must cover the 3000ms TTL, raw={raw}"
+        Some("max-age=2"),
+        "remaining lifetime must not exceed the 3000ms TTL, raw={raw}"
     );
 }
 
@@ -291,8 +291,8 @@ async fn two_second_ttl_keeps_max_age_at_two() {
     let raw = fixture.get("/k/long").await;
     assert_eq!(
         header(&raw, "Cache-Control"),
-        Some("max-age=2"),
-        "fresh 2000ms entry must expose the remaining whole TTL, raw={raw}"
+        Some("max-age=1"),
+        "fresh 2000ms entry must not overstate remaining TTL, raw={raw}"
     );
 }
 
@@ -480,7 +480,34 @@ async fn stale_is_served_with_max_stale_inside_window() {
     assert_eq!(json_body(&raw), json!({"v": 1}));
     assert_eq!(header(&raw, "X-Cache"), Some("STALE"));
     assert_eq!(header(&raw, "Cache-Control"), Some("max-age=0"));
-    assert_eq!(header(&raw, "Warning"), Some("110 - \"Response is Stale\""));
+    assert_eq!(header(&raw, "Warning"), None);
+}
+
+#[tokio::test]
+async fn stale_conditional_get_returns_304() {
+    let fixture = Fixture::start(Config {
+        stale_window: Duration::from_secs(5),
+        ..Config::tests()
+    })
+    .await;
+    let put = fixture
+        .put("/k/stale-cond", &value_body(json!(1), Some(60)))
+        .await;
+    let etag = header(&put, "ETag").unwrap().to_owned();
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let raw = fixture
+        .send(&request(
+            "GET",
+            "/k/stale-cond",
+            &[
+                ("Cache-Control", "max-stale=5"),
+                ("If-None-Match", &etag),
+            ],
+            "",
+        ))
+        .await;
+    assert_eq!(status(&raw), 304, "raw={raw}");
+    assert_eq!(header(&raw, "ETag"), Some(etag.as_str()));
 }
 
 #[tokio::test]
@@ -722,7 +749,7 @@ async fn hit_reports_age_and_zero_remaining_max_age_when_stale() {
     assert_eq!(status(&stale), 200);
     assert_eq!(header(&stale, "X-Cache"), Some("STALE"));
     assert_eq!(header(&stale, "Cache-Control"), Some("max-age=0"));
-    assert!(header(&stale, "Warning").is_some_and(|value| value.starts_with("110")));
+    assert_eq!(header(&stale, "Warning"), None);
 }
 
 #[tokio::test]
@@ -1348,4 +1375,62 @@ async fn a_flat_command_carries_the_same_argument_budget() {
         .await;
     assert_eq!(status(&raw), 200, "raw={raw}");
     assert_eq!(json_body(&raw), json!({"result": "OK"}));
+}
+
+#[tokio::test]
+async fn repeated_if_none_match_fields_are_combined() {
+    let fixture = Fixture::plain().await;
+    let put = fixture
+        .put("/k/multi-inm", &value_body(json!("v"), None))
+        .await;
+    let etag = header(&put, "ETag").unwrap().to_owned();
+    let raw = fixture
+        .send(&request(
+            "GET",
+            "/k/multi-inm",
+            &[("If-None-Match", "\"other\""), ("If-None-Match", &etag)],
+            "",
+        ))
+        .await;
+    assert_eq!(status(&raw), 304, "raw={raw}");
+}
+
+#[tokio::test]
+async fn repeated_cache_control_fields_are_combined() {
+    let fixture = Fixture::start(Config {
+        stale_window: Duration::from_secs(5),
+        ..Config::tests()
+    })
+    .await;
+    fixture
+        .put("/k/multi-cc", &value_body(json!("v"), Some(60)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let raw = fixture
+        .send(&request(
+            "GET",
+            "/k/multi-cc",
+            &[
+                ("Cache-Control", "max-age=0"),
+                ("Cache-Control", "max-stale=5"),
+            ],
+            "",
+        ))
+        .await;
+    assert_eq!(status(&raw), 200, "raw={raw}");
+    assert_eq!(header(&raw, "X-Cache"), Some("STALE"));
+}
+
+#[tokio::test]
+async fn delete_expired_key_is_not_found() {
+    let fixture = Fixture::plain().await;
+    fixture
+        .put("/k/expired-del", &value_body(json!("v"), Some(60)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let raw = fixture
+        .send(&request("DELETE", "/k/expired-del", &[], ""))
+        .await;
+    assert_eq!(status(&raw), 404, "raw={raw}");
+    assert_eq!(counter(&fixture.get("/metrics").await, "entries"), 0);
 }
