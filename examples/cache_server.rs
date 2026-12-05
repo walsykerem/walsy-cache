@@ -965,49 +965,114 @@ fn http_date(secs: u64) -> String {
 }
 
 // RFC 9110 5.6.7: recipients accept IMF-fixdate, RFC 850 and asctime.
-fn parse_http_date(text: &str) -> Option<u64> {
+fn parse_http_date(text: &str) -> Option<i64> {
+    const WEEK: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const WEEKDAY: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
     const MONTH: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let rest = match text.trim().split_once(',') {
-        Some((_, rest)) => rest.trim(),
-        None => text.trim(),
+    const MONTH_DAYS: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let digits = |text: &str, width: usize| {
+        (text.len() == width && text.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| text.parse::<u64>().ok())
+            .flatten()
     };
-    let tokens: Vec<&str> = rest.split_whitespace().collect();
-    let (day, month, year, clock) = match tokens.as_slice() {
-        // IMF-fixdate: 06 Nov 1994 08:49:37 GMT
-        [day, month, year, clock, "GMT"] if day.parse::<u32>().is_ok() => {
-            (*day, *month, *year, *clock)
+    let clock_seconds = |text: &str| {
+        let mut parts = text.split(':');
+        let hour = digits(parts.next()?, 2)?;
+        let minute = digits(parts.next()?, 2)?;
+        let second = digits(parts.next()?, 2)?;
+        if parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+            return None;
         }
-        // asctime: Sun Nov  6 08:49:37 1994
-        [_weekday, month, day, clock, year] if MONTH.contains(month) => {
-            (*day, *month, *year, *clock)
-        }
-        // RFC 850: 06-Nov-94 08:49:37 GMT
-        [date, clock, "GMT"] => {
-            let mut parts = date.split('-');
-            (parts.next()?, parts.next()?, parts.next()?, *clock)
-        }
-        _ => return None,
+        Some(hour * 3_600 + minute * 60 + second)
     };
-    let day: u32 = day.parse().ok()?;
-    let month = MONTH
-        .iter()
-        .position(|name| name.eq_ignore_ascii_case(month))? as u32
-        + 1;
-    let mut year: i64 = year.parse().ok()?;
-    if year < 100 {
-        year += if year < 70 { 2000 } else { 1900 };
-    }
-    let clock: Vec<u64> = clock
-        .split(':')
-        .map(|part| part.parse().ok())
-        .collect::<Option<_>>()?;
-    if clock.len() != 3 || clock[0] > 23 || clock[1] > 59 || clock[2] > 60 {
+    let text = text.trim();
+    let (weekday, day, month, year, seconds, long_weekday) =
+        if let Some((weekday, rest)) = text.split_once(", ") {
+            let fields: Vec<&str> = rest.split(' ').collect();
+            match fields.as_slice() {
+                // IMF-fixdate: 06 Nov 1994 08:49:37 GMT
+                [day, month, year, clock, "GMT"] => (
+                    weekday,
+                    digits(day, 2)? as u32,
+                    *month,
+                    digits(year, 4)? as i64,
+                    clock_seconds(clock)?,
+                    false,
+                ),
+                // RFC 850: 06-Nov-94 08:49:37 GMT
+                [date, clock, "GMT"] => {
+                    let mut parts = date.split('-');
+                    let day = digits(parts.next()?, 2)?;
+                    let month = parts.next()?;
+                    let short_year = digits(parts.next()?, 2)?;
+                    if parts.next().is_some() {
+                        return None;
+                    }
+                    let current_year = civil_from_days((now_secs() / 86_400) as i64).0;
+                    let mut year = current_year / 100 * 100 + short_year as i64;
+                    if year > current_year + 50 {
+                        year -= 100;
+                    }
+                    (
+                        weekday,
+                        day as u32,
+                        month,
+                        year,
+                        clock_seconds(clock)?,
+                        true,
+                    )
+                }
+                _ => return None,
+            }
+        } else {
+            let fields: Vec<&str> = text.split(' ').collect();
+            let (weekday, month, day, clock, year) = match fields.as_slice() {
+                // asctime: Sun Nov 16 08:49:37 1994
+                [weekday, month, day, clock, year] => (*weekday, *month, *day, *clock, *year),
+                // asctime: Sun Nov  6 08:49:37 1994
+                [weekday, month, "", day, clock, year] => (*weekday, *month, *day, *clock, *year),
+                _ => return None,
+            };
+            (
+                weekday,
+                digits(day, 1 + usize::from(day.len() == 2))? as u32,
+                month,
+                digits(year, 4)? as i64,
+                clock_seconds(clock)?,
+                false,
+            )
+        };
+    let month = MONTH.iter().position(|name| *name == month)? as u32 + 1;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = if month == 2 && leap {
+        29
+    } else {
+        MONTH_DAYS[month as usize - 1]
+    };
+    if year < 1900 || day == 0 || day > month_days {
         return None;
     }
     let days = days_from_civil(year, month, day);
-    Some((days as u64) * 86_400 + clock[0] * 3_600 + clock[1] * 60 + clock[2])
+    let expected = (days + 4).rem_euclid(7) as usize;
+    if if long_weekday {
+        WEEKDAY[expected]
+    } else {
+        WEEK[expected]
+    } != weekday
+    {
+        return None;
+    }
+    days.checked_mul(86_400)?.checked_add(seconds as i64)
 }
 
 fn percent_encode(text: &str) -> String {
@@ -1403,26 +1468,53 @@ fn meta_for(state: &mut State, name: &str) -> Option<Meta> {
     Some(meta)
 }
 
-fn etag_matches(list: &str, etag: &str) -> bool {
-    let naked = |tag: &str| {
-        tag.trim()
-            .trim_start_matches("W/")
-            .trim_matches('"')
-            .to_owned()
+fn entity_tag(tag: &str) -> Option<(&str, bool)> {
+    let (weak, opaque) = tag
+        .strip_prefix("W/")
+        .map_or((false, tag), |opaque| (true, opaque));
+    let opaque = opaque.strip_prefix('"')?.strip_suffix('"')?;
+    opaque
+        .bytes()
+        .all(|byte| byte == 0x21 || (0x23..=0x7e).contains(&byte) || byte >= 0x80)
+        .then_some((opaque, weak))
+}
+
+fn etag_list_matches(list: &str, etag: &str, strong: bool) -> bool {
+    let Some((ours, ours_weak)) = entity_tag(etag.trim()) else {
+        return false;
     };
-    let ours = naked(etag);
-    list.split(',')
-        .any(|part| part.trim() == "*" || naked(part) == ours)
+    if list.trim() == "*" {
+        return true;
+    }
+    let matches = |member: &str| {
+        entity_tag(member.trim())
+            .is_some_and(|(opaque, weak)| opaque == ours && (!strong || (!weak && !ours_weak)))
+    };
+    let mut start = 0;
+    let mut quoted = false;
+    for (index, byte) in list.bytes().enumerate() {
+        match byte {
+            b'"' => quoted = !quoted,
+            b',' if !quoted => {
+                if matches(&list[start..index]) {
+                    return true;
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    !quoted && matches(&list[start..])
+}
+
+fn etag_matches(list: &str, etag: &str) -> bool {
+    etag_list_matches(list, etag, false)
 }
 
 // RFC 9110 13.1.1: If-Match uses the strong comparison function, so a weak tag
 // never matches and the write must fail instead of silently overwriting.
 fn etag_strong_matches(list: &str, etag: &str) -> bool {
-    let ours = etag.trim();
-    list.split(',').any(|part| {
-        let part = part.trim();
-        part == "*" || (!part.starts_with("W/") && !ours.starts_with("W/") && part == ours)
-    })
+    etag_list_matches(list, etag, true)
 }
 
 fn command(store: &Store, request: &Request, config: &Config) -> Response {
@@ -1478,7 +1570,7 @@ fn unmodified_ok(request: &Request, modified: u64) -> bool {
         .header("if-unmodified-since")
         .and_then(parse_http_date)
     {
-        Some(at) => modified == 0 || modified <= at,
+        Some(at) => modified == 0 || i64::try_from(modified).is_ok_and(|modified| modified <= at),
         None => true,
     }
 }
@@ -1573,10 +1665,6 @@ fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> R
         .get(name)
         .map(|entry| (entry.value.clone(), entry.expires))
     else {
-        // RFC 9110 13.2.1: If-Match on any method fails when the key is absent.
-        if request.header("if-match").is_some() {
-            return precondition_failed();
-        }
         state.metrics.misses += 1;
         let mut response = Response::json(404, json!({ "error": "not found" }));
         response
@@ -1589,8 +1677,10 @@ fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> R
         // RFC 9111 5.2.1.2: max-stale is a whole number of seconds, so compare
         // durations rather than truncated seconds.
         let stale_for = expires.map(|at| now.duration_since(at));
-        let stale_ok = expires.is_some_and(|at| at + config.stale_window > now)
-            && config.stale_window > Duration::ZERO
+        let stale_ok = expires.is_some_and(|at| {
+            at.checked_add(config.stale_window)
+                .is_some_and(|end| end > now)
+        }) && config.stale_window > Duration::ZERO
             && request.max_stale().is_some_and(|max| {
                 stale_for.is_some_and(|elapsed| elapsed <= Duration::from_secs(max))
             });
@@ -1637,7 +1727,10 @@ fn read_rest(store: &Store, name: &str, request: &Request, config: &Config) -> R
         None => request
             .header("if-modified-since")
             .and_then(parse_http_date)
-            .is_some_and(|at| meta.modified != 0 && meta.modified <= at),
+            .is_some_and(|at| {
+                meta.modified != 0
+                    && i64::try_from(meta.modified).is_ok_and(|modified| modified <= at)
+            }),
     };
     if fresh {
         state.metrics.hits += 1;
@@ -1684,25 +1777,27 @@ fn delete(store: &Store, name: &str, request: &Request) -> Response {
     // RFC 9110 13.2: preconditions apply to DELETE as well, so a stale client
     // cannot silently remove a newer write.
     let existing = state.map.get(name).is_some_and(live);
-    if let Some(list) = request.header("if-match") {
-        let current = meta_for(&mut state, name).filter(|_| existing);
-        if !current.is_some_and(|meta| etag_strong_matches(list, &meta.etag)) {
-            return precondition_failed();
+    // RFC 9110 13.2.1: an absent or expired key already yields 404, so every
+    // precondition must be ignored before the method is applied.
+    if existing {
+        if let Some(list) = request.header("if-match") {
+            let current = meta_for(&mut state, name);
+            if !current.is_some_and(|meta| etag_strong_matches(list, &meta.etag)) {
+                return precondition_failed();
+            }
+        } else if request.header("if-unmodified-since").is_some() {
+            let current = meta_for(&mut state, name);
+            if !current.is_some_and(|meta| unmodified_ok(request, meta.modified)) {
+                return precondition_failed();
+            }
         }
-    } else if request.header("if-unmodified-since").is_some() {
-        // A restrictive date on a DELETE fails even when the key is gone: the
-        // client cannot tell "never existed" from "someone already removed it".
-        let current = meta_for(&mut state, name).filter(|_| existing);
-        if !current.is_some_and(|meta| unmodified_ok(request, meta.modified)) {
-            return precondition_failed();
-        }
-    }
-    // If-None-Match is false when the tag does not match, so any match means
-    // the client is working from the current representation (RFC 9110 13.1.2).
-    if let Some(list) = request.header("if-none-match") {
-        let current = meta_for(&mut state, name).filter(|_| existing);
-        if current.is_some_and(|meta| etag_matches(list, &meta.etag)) {
-            return precondition_failed();
+        // If-None-Match is false when the tag does not match, so any match means
+        // the client is working from the current representation (RFC 9110 13.1.2).
+        if let Some(list) = request.header("if-none-match") {
+            let current = meta_for(&mut state, name);
+            if current.is_some_and(|meta| etag_matches(list, &meta.etag)) {
+                return precondition_failed();
+            }
         }
     }
     let present = state.map.remove(name).is_some();
@@ -1789,9 +1884,10 @@ fn error_route(code: u16) -> Response {
 fn unauthorized(config: &Config, request: &Request) -> bool {
     let bearer = |wanted: &str| {
         request.header("authorization").is_some_and(|value| {
-            value
-                .strip_prefix("Bearer ")
-                .is_some_and(|given| token_eq(given, wanted))
+            value.split_once(' ').is_some_and(|(scheme, given)| {
+                scheme.eq_ignore_ascii_case("Bearer")
+                    && token_eq(given.trim_start_matches(' '), wanted)
+            })
         })
     };
     // The admin surface and the public metrics route share one payload, so the
@@ -2328,7 +2424,34 @@ mod tests {
         );
         assert_eq!(parse_http_date("Sun Nov  6 08:49:37 1994"), Some(fixed));
         assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(
+            parse_http_date("Mon, 01 Jan 1900 00:00:00 GMT"),
+            Some(-2_208_988_800)
+        );
+        for invalid in [
+            "Mon, 06 Nov 1994 08:49:37 GMT",
+            "Sun, 31 Feb 1994 08:49:37 GMT",
+            "Sun, 06 nov 1994 08:49:37 GMT",
+            "Sun, 6 Nov 1994 08:49:37 GMT",
+            "Sun, +6 Nov 1994 08:49:37 GMT",
+        ] {
+            assert_eq!(parse_http_date(invalid), None, "{invalid}");
+        }
         assert_eq!(parse_http_date("not a date"), None);
+    }
+
+    #[test]
+    fn entity_tag_lists_require_valid_quoted_tags() {
+        let ours = "\"abc\"";
+        assert!(etag_matches(ours, ours));
+        assert!(etag_matches("W/\"abc\"", ours));
+        assert!(etag_matches("\"x\", \"a,b\", \"abc\"", ours));
+        assert!(etag_matches("\"x\", \"a,b\"", "\"a,b\""));
+        assert!(etag_strong_matches("\"x\", \"abc\"", ours));
+        assert!(!etag_strong_matches("W/\"abc\"", ours));
+        assert!(!etag_matches("abc", ours));
+        assert!(!etag_matches("W/abc", ours));
+        assert!(!etag_matches("\"x\", *", "\"y\""));
     }
 
     #[test]

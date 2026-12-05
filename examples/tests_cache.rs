@@ -978,7 +978,7 @@ async fn read_honors_if_match() {
     let absent = fixture
         .send(&request("GET", "/k/im-absent", &[("If-Match", &etag)], ""))
         .await;
-    assert_eq!(status(&absent), 412, "raw={absent}");
+    assert_eq!(status(&absent), 404, "raw={absent}");
 }
 
 #[tokio::test]
@@ -1015,6 +1015,30 @@ async fn max_stale_compares_subsecond_age() {
         .send(&request(
             "GET",
             "/k/ss",
+            &[("Cache-Control", "max-stale=0")],
+            "",
+        ))
+        .await;
+    assert_eq!(status(&stale), 404, "raw={stale}");
+}
+
+#[tokio::test]
+async fn huge_stale_window_does_not_overflow() {
+    let fixture = Fixture::start(Config {
+        stale_window: Duration::MAX,
+        ..Config::tests()
+    })
+    .await;
+    let put = fixture
+        .put("/k/huge-stale", &value_body(json!(1), Some(1)))
+        .await;
+    assert_eq!(status(&put), 201);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let stale = fixture
+        .send(&request(
+            "GET",
+            "/k/huge-stale",
             &[("Cache-Control", "max-stale=0")],
             "",
         ))
@@ -1258,27 +1282,57 @@ async fn command_reads_count_as_recent_use() {
 }
 
 #[tokio::test]
-async fn delete_on_a_missing_key_fails_a_stale_date_precondition() {
+async fn delete_ignores_preconditions_when_key_is_missing() {
     let fixture = Fixture::plain().await;
     let put = fixture.put("/k/gone", &value_body(json!(1), None)).await;
     assert_eq!(status(&put), 201);
     let removed = fixture.send(&request("DELETE", "/k/gone", &[], "")).await;
     assert_eq!(status(&removed), 204, "raw={removed}");
-    let stale = fixture
-        .send(&request(
-            "DELETE",
-            "/k/gone",
-            &[("If-Unmodified-Since", "Thu, 01 Jan 1970 00:00:00 GMT")],
-            "",
-        ))
-        .await;
-    assert_eq!(
-        status(&stale),
-        412,
-        "a restrictive date must fail even when the key is gone, raw={stale}"
-    );
-    let plain_delete = fixture.send(&request("DELETE", "/k/gone", &[], "")).await;
-    assert_eq!(status(&plain_delete), 404, "raw={plain_delete}");
+
+    for header in [
+        ("If-Match", "\"nope\""),
+        ("If-Unmodified-Since", "Thu, 01 Jan 1970 00:00:00 GMT"),
+        ("If-None-Match", "*"),
+    ] {
+        let raw = fixture
+            .send(&request("DELETE", "/k/gone", &[header], ""))
+            .await;
+        assert_eq!(status(&raw), 404, "{header:?}, raw={raw}");
+    }
+}
+
+#[tokio::test]
+async fn delete_ignores_preconditions_when_key_is_expired() {
+    let fixture = Fixture::plain().await;
+    for name in ["match", "date", "none"] {
+        let put = fixture
+            .put(
+                &format!("/k/expired-{name}"),
+                &value_body(json!(1), Some(60)),
+            )
+            .await;
+        assert_eq!(status(&put), 201);
+    }
+    tokio::time::sleep(Duration::from_millis(160)).await;
+
+    for (name, header) in [
+        ("match", ("If-Match", "\"nope\"")),
+        (
+            "date",
+            ("If-Unmodified-Since", "Thu, 01 Jan 1970 00:00:00 GMT"),
+        ),
+        ("none", ("If-None-Match", "*")),
+    ] {
+        let raw = fixture
+            .send(&request(
+                "DELETE",
+                &format!("/k/expired-{name}"),
+                &[header],
+                "",
+            ))
+            .await;
+        assert_eq!(status(&raw), 404, "{header:?}, raw={raw}");
+    }
 }
 
 #[tokio::test]

@@ -86,7 +86,7 @@ async fn token_required_on_every_route_without_header() {
 }
 
 #[tokio::test]
-async fn token_rejects_wrong_and_lowercase_prefixed_tokens() {
+async fn token_rejects_wrong_token_and_accepts_case_insensitive_scheme() {
     let fixture = Fixture::start(Config {
         token: Some("s3cret".to_owned()),
         ..Config::tests()
@@ -103,19 +103,17 @@ async fn token_rejects_wrong_and_lowercase_prefixed_tokens() {
     assert_eq!(status(&wrong), 401, "wrong token");
     assert_eq!(json_body(&wrong)["error"].as_str(), Some("unauthorized"));
 
-    let lowercase = fixture
-        .send(&request(
-            "GET",
-            "/metrics",
-            &[("Authorization", "bearer s3cret")],
-            "",
-        ))
-        .await;
-    assert_eq!(status(&lowercase), 401, "lowercase bearer prefix");
-    assert_eq!(
-        json_body(&lowercase)["error"].as_str(),
-        Some("unauthorized")
-    );
+    for authorization in ["bearer s3cret", "BEARER s3cret", "Bearer  s3cret"] {
+        let valid = fixture
+            .send(&request(
+                "GET",
+                "/metrics",
+                &[("Authorization", authorization)],
+                "",
+            ))
+            .await;
+        assert_eq!(status(&valid), 200, "{authorization}");
+    }
 }
 
 #[tokio::test]
